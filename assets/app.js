@@ -7,7 +7,7 @@ import {
 } from './model.js';
 import { GitHubRepo, SyncError, fetchLegacyGist } from './sync.js';
 
-const APP_VERSION = '4.0.0';
+const APP_VERSION = '4.0.1';
 const LEGACY_DATA_KEY = 'yeobaek_unified_journal_v3';
 const LEGACY_CFG_KEY = 'yeobaek_unified_cfg_v3';
 const NAVER_TTL = 30 * 60 * 1000;
@@ -91,7 +91,7 @@ function toast(msg, ms = 2600) {
 const S = {
   diaries: {},
   places: {},
-  cfg: { token: '', repo: '', autoSync: true, naverProxy: '', naverKey: '', legacyGistId: '' },
+  cfg: { token: '', repo: '', autoSync: true, legacyGistId: '' },
   naver: { events: [], fetchedAt: 0, warnings: [], calendars: [], error: '' },
   pending: {},            // photoId → 생성시각 (업로드 대기)
   view: 'calendar',
@@ -299,39 +299,88 @@ const calColor = (name) => {
   return `cal-c${(i < 0 ? 0 : i) % 5}`;
 };
 
-async function refreshNaver({ silent = false, force = false } = {}) {
-  if (!S.cfg.naverProxy) {
-    if (!silent) { toast('설정에서 네이버 캘린더 프록시 URL을 입력해 주세요.'); openSettings(); }
+// 네이버 캘린더는 iCal 구독 주소가 없어, 비공개 데이터 레포의 GitHub Actions가 CalDAV로 읽어
+// data/naver.ics 에 저장합니다. 앱은 동기화 토큰으로 그 파일을 읽습니다.
+const NAVER_ICS = 'data/naver.ics';
+const NAVER_STATUS = 'data/naver-status.json';
+const NAVER_WORKFLOW = 'naver-calendar.yml';
+let naverBusy = false;
+
+async function refreshNaver({ silent = false, dispatch = false } = {}) {
+  if (!syncConfigured()) {
+    if (!silent) { toast('먼저 설정에서 GitHub 데이터 레포를 연결해 주세요.'); openSettings(); }
     return;
   }
-  if (!silent) toast('네이버 캘린더를 불러오는 중…');
+  if (naverBusy) return;
+  naverBusy = true;
+  const gh = new GitHubRepo(S.cfg);
   try {
-    const url = new URL(S.cfg.naverProxy);
-    if (S.cfg.naverKey) url.searchParams.set('key', S.cfg.naverKey);
-    if (force) url.searchParams.set('force', '1');
-    const res = await fetch(url.toString(), { cache: 'no-store', redirect: 'follow' });
-    const text = await res.text();
-    const t = text.trim();
-    if (t.startsWith('{')) {
-      let j = {};
-      try { j = JSON.parse(t); } catch { /* noop */ }
-      throw new Error(j.error || '프록시 응답 오류');
+    if (dispatch) {
+      try {
+        await gh.dispatch(NAVER_WORKFLOW);
+        toast('네이버 일정 갱신을 요청했습니다. 1~2분 뒤 반영됩니다.', 3500);
+        [50, 100, 160].forEach(sec => setTimeout(() => refreshNaver({ silent: true }), sec * 1000));
+      } catch (e) {
+        if (!silent) toast(e.status === 404 ? '데이터 레포에 네이버 연동이 설치되지 않았습니다(설정 › 네이버 캘린더).' : '즉시 갱신 권한이 없어 최근 저장본을 불러옵니다(토큰에 Actions 권한 필요).', 4000);
+      }
     }
-    if (!t.includes('BEGIN:VCALENDAR')) {
-      throw new Error(/<html/i.test(t) ? 'Apps Script 배포 권한을 "모든 사용자"로 설정했는지 확인하세요.' : '응답이 iCal 형식이 아닙니다.');
+    const [file, statusFile] = await Promise.all([gh.getText(NAVER_ICS), gh.getText(NAVER_STATUS).catch(() => null)]);
+    let status = {};
+    try { status = statusFile ? JSON.parse(statusFile.text) : {}; } catch { /* noop */ }
+    const errs = status.errors || [];
+    if (!file) {
+      S.naver = { ...S.naver, fetchedAt: Date.now(), error: errs[0] || '아직 네이버 일정 파일이 없습니다. 설정 › 네이버 캘린더에서 연동을 설치하고 시크릿을 등록하세요.' };
+    } else {
+      const changed = file.sha !== S.naver.sha;
+      const r = changed ? parseICS(file.text, { defaultTz: 'Asia/Seoul' }) : null;
+      S.naver = {
+        ...S.naver,
+        ...(r ? { events: r.events, calendars: r.calendars } : {}),
+        sha: file.sha,
+        fetchedAt: Date.now(),
+        updatedAt: status.updatedAt ? Date.parse(status.updatedAt) : 0,
+        warnings: errs,
+        error: ''
+      };
+      if (changed) occCache.clear();
     }
-    const r = parseICS(text, { defaultTz: 'Asia/Seoul' });
-    S.naver = { events: r.events, fetchedAt: Date.now(), warnings: r.warnings, calendars: r.calendars, error: '' };
-    occCache.clear();
     await store.kvSet('naver', S.naver);
-    render();
-    if (!silent) toast(`네이버 일정 ${r.events.length}건을 불러왔습니다.${r.warnings.length ? ' (일부 캘린더 오류)' : ''}`);
+    if (S.view === 'calendar') renderCalendar();
+    if (!silent && !dispatch) toast(S.naver.error ? S.naver.error : `네이버 일정 ${S.naver.events.length}건${errs.length ? ' (일부 오류)' : ''}`, 3500);
   } catch (e) {
     S.naver.error = e.message || String(e);
     await store.kvSet('naver', S.naver);
-    if (!silent) toast('일정 불러오기 실패: ' + S.naver.error, 4000);
-    if (S.view === 'calendar') render();
+    if (!silent) toast('네이버 일정 불러오기 실패: ' + S.naver.error, 4000);
+    if (S.view === 'calendar') renderCalendar();
+  } finally {
+    naverBusy = false;
   }
+}
+
+async function installNaverSync() {
+  if (!syncConfigured()) return setNaverStatus('먼저 GitHub 데이터 레포와 토큰을 저장하세요.', 'err');
+  setNaverStatus('설치 중…');
+  try {
+    const [py, yml] = await Promise.all(['naver-sync/naver_caldav.py', 'naver-sync/naver-calendar.yml'].map(async (f) => {
+      const r = await fetch(f, { cache: 'no-store' });
+      if (!r.ok) throw new Error(`${f} 를 불러오지 못했습니다.`);
+      return r.text();
+    }));
+    const gh = new GitHubRepo(S.cfg);
+    await gh.putText('scripts/naver_caldav.py', py, 'add naver caldav sync script');
+    try {
+      await gh.putText(`.github/workflows/${NAVER_WORKFLOW}`, yml, 'add naver calendar workflow');
+    } catch (e) {
+      return setNaverStatus('스크립트는 올렸지만 워크플로 파일은 올리지 못했습니다. 토큰에 "Workflows: Read and write" 권한을 추가하거나, README의 수동 설치를 따르세요.', 'err');
+    }
+    setNaverStatus('✓ 설치 완료. 이제 아래 링크에서 NAVER_ID, NAVER_APP_PASSWORD 시크릿을 등록하세요.', 'ok');
+  } catch (e) {
+    setNaverStatus('설치 실패: ' + (e.message || e), 'err');
+  }
+}
+function setNaverStatus(msg, cls = '') {
+  const el = $('#cfNaverStatus');
+  if (el) { el.className = 'status-line ' + cls; el.textContent = msg; }
 }
 
 /* ───────────────────────── 동기화 ───────────────────────── */
@@ -531,11 +580,11 @@ function renderCalendar() {
   }
 
   const nv = S.naver;
-  const naverLine = !S.cfg.naverProxy
+  const naverLine = !syncConfigured() || (!nv.fetchedAt && !nv.events.length)
     ? `<button class="btn btn-sm btn-ghost muted" data-act="openSettings">네이버 캘린더 연결하기 →</button>`
     : nv.error
-      ? `<span class="small" style="color:var(--danger)">네이버 일정 오류: ${esc(nv.error)}</span>`
-      : `<span class="small muted">네이버 일정 ${nv.events.length}건 · ${ago(nv.fetchedAt)} 갱신${nv.warnings.length ? ' · ⚠️ 일부 캘린더 실패' : ''}</span>`;
+      ? `<button class="btn btn-sm btn-ghost" style="color:var(--danger);white-space:normal;text-align:left" data-act="openSettings">네이버 일정: ${esc(nv.error)}</button>`
+      : `<span class="small muted">네이버 일정 ${nv.events.length}건 · ${nv.updatedAt ? `${ago(nv.updatedAt)} 변경` : `${ago(nv.fetchedAt)} 확인`}${nv.warnings.length ? ' · ⚠️ 일부 캘린더 오류' : ''}</span>`;
 
   el.innerHTML = `
   <div class="cal-layout">
@@ -1192,11 +1241,13 @@ async function openSettings() {
     <div class="row wrap" style="margin-top:10px"><button class="btn" data-act="cfgTest">연결 확인</button><button class="btn" data-act="cfgSync">지금 동기화</button></div>
     <div id="cfSyncStatus" class="status-line ${S.sync.state === 'error' ? 'err' : ''}">${S.sync.state === 'error' ? esc(S.sync.msg) : syncConfigured() ? `마지막 동기화: ${ago(S.sync.last)} · 업로드 대기 사진 ${Object.keys(S.pending).length}장` : '동기화를 설정하지 않으면 이 기기에만 저장됩니다.'}</div>
 
-    <h4>📅 네이버 캘린더</h4>
-    <div class="field"><label for="cfProxy">Apps Script 웹앱 URL</label><input id="cfProxy" type="url" value="${esc(c.naverProxy)}" placeholder="https://script.google.com/macros/s/…/exec" autocapitalize="off" spellcheck="false" /></div>
-    <div class="field"><label for="cfKey">접근 키 (Code.gs의 ACCESS_KEY)</label><input id="cfKey" type="password" value="${esc(c.naverKey)}" autocomplete="off" /></div>
-    <div class="row"><button class="btn" data-act="cfgNaver">저장 후 불러오기</button></div>
-    <div class="status-line ${nv.error ? 'err' : nv.fetchedAt ? 'ok' : ''}">${nv.error ? esc(nv.error) : nv.fetchedAt ? `일정 ${nv.events.length}건 · ${esc((nv.calendars || []).join(', ') || '캘린더')} · ${ago(nv.fetchedAt)}` : '아직 불러오지 않았습니다.'}</div>
+    <h4>📅 네이버 캘린더 (CalDAV)</h4>
+    <div class="help" style="font-size:12px;line-height:1.6">네이버 캘린더는 iCal 구독 주소가 없어, <b>데이터 레포의 GitHub Actions</b>가 매시간 CalDAV로 일정을 읽어 저장합니다.<br/>
+      ① 아래 <b>연동 설치</b> (토큰에 Workflows 권한 필요 — 없으면 README의 수동 설치)<br/>
+      ② 데이터 레포 시크릿에 <code>NAVER_ID</code>, <code>NAVER_APP_PASSWORD</code>(네이버 2단계 인증의 애플리케이션 비밀번호) 등록
+      ${c.repo ? `<br/><a href="https://github.com/${esc(c.repo)}/settings/secrets/actions" target="_blank" rel="noopener">→ ${esc(c.repo)} 시크릿 설정 열기</a>` : ''}</div>
+    <div class="row wrap" style="margin-top:8px"><button class="btn" data-act="cfgNaverInstall">① 연동 설치</button><button class="btn" data-act="cfgNaverRun">지금 갱신</button></div>
+    <div id="cfNaverStatus" class="status-line ${nv.error ? 'err' : nv.fetchedAt ? 'ok' : ''}">${nv.error ? esc(nv.error) : nv.fetchedAt ? `일정 ${nv.events.length}건 · ${esc((nv.calendars || []).join(', ') || '캘린더')} · ${nv.updatedAt ? ago(nv.updatedAt) + ' 변경' : ago(nv.fetchedAt) + ' 확인'}` : '아직 불러오지 않았습니다.'}</div>
     ${(nv.warnings || []).map(w => `<div class="warn">⚠️ ${esc(w)}</div>`).join('')}
 
     <h4>💾 백업 · 이전 버전</h4>
@@ -1214,8 +1265,6 @@ function readCfgForm() {
   S.cfg.repo = v('cfRepo');
   S.cfg.token = v('cfToken');
   S.cfg.autoSync = $('#cfAuto') ? $('#cfAuto').checked : S.cfg.autoSync;
-  S.cfg.naverProxy = v('cfProxy');
-  S.cfg.naverKey = v('cfKey');
   S.cfg.legacyGistId = v('cfGist');
   return saveCfg();
 }
@@ -1265,7 +1314,6 @@ async function migrateV3() {
     const oldCfg = JSON.parse(localStorage.getItem(LEGACY_CFG_KEY) || 'null');
     if (oldCfg) {
       if (oldCfg.gistId && !S.cfg.legacyGistId) S.cfg.legacyGistId = oldCfg.gistId;
-      if (oldCfg.naverProxyUrl && !S.cfg.naverProxy) S.cfg.naverProxy = oldCfg.naverProxyUrl;
       await saveCfg();
     }
     const raw = localStorage.getItem(LEGACY_DATA_KEY);
@@ -1391,7 +1439,7 @@ const actions = {
     if (!syncConfigured() || S.sync.state === 'error') { openSettings(); if (S.sync.state === 'error') toast(S.sync.msg, 4000); return; }
     runSync({ manual: true });
   },
-  refreshNaver: () => refreshNaver({ force: true }),
+  refreshNaver: () => refreshNaver({ dispatch: true }),
   openSettings: () => openSettings(),
   // 설정
   cfgSave: async () => { await readCfgForm(); closeModal(); setSyncState(syncConfigured() ? 'pending' : 'off'); toast('설정을 저장했습니다.'); if (syncConfigured()) runSync(); },
@@ -1412,7 +1460,8 @@ const actions = {
     await runSync({ manual: true });
     setCfgStatus(S.sync.state === 'error' ? S.sync.msg : `✓ 동기화 완료 · ${ago(S.sync.last)}`, S.sync.state === 'error' ? 'err' : 'ok');
   },
-  cfgNaver: async () => { await readCfgForm(); closeModal(); await refreshNaver({ force: true }); },
+  cfgNaverInstall: async () => { await readCfgForm(); await installNaverSync(); },
+  cfgNaverRun: async () => { await readCfgForm(); closeModal(); await refreshNaver({ dispatch: true }); },
   exportJson: () => exportJson(),
   importJson: () => pickFiles(async (files) => {
     if (!files[0]) return;
@@ -1511,7 +1560,7 @@ function bindEvents() {
       if (syncConfigured() && S.sync.state === 'pending') runSync();
     } else {
       if (syncConfigured() && Date.now() - S.sync.last > 60000) scheduleSync(300);
-      if (S.cfg.naverProxy && Date.now() - S.naver.fetchedAt > NAVER_TTL) refreshNaver({ silent: true });
+      if (syncConfigured() && Date.now() - (S.naver.fetchedAt || 0) > NAVER_TTL) refreshNaver({ silent: true });
     }
   });
   window.addEventListener('online', () => scheduleSync(500));
@@ -1539,7 +1588,7 @@ async function init() {
   setSyncState(syncConfigured() ? (S.sync.last ? 'ok' : 'pending') : 'off');
   render();
   store.persist();
-  if (S.cfg.naverProxy && Date.now() - (S.naver.fetchedAt || 0) > NAVER_TTL) refreshNaver({ silent: true });
+  if (syncConfigured() && Date.now() - (S.naver.fetchedAt || 0) > NAVER_TTL) refreshNaver({ silent: true });
   if (syncConfigured()) scheduleSync(600);
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     navigator.serviceWorker.register('sw.js').catch(() => { /* noop */ });

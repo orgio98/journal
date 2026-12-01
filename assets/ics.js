@@ -204,7 +204,7 @@ export function parseICS(text, opts = {}) {
         if (built) events.push(built);
         ev = null;
       }
-      if (comp === 'VCALENDAR' && calName) calendars.push(calName);
+      if (comp === 'VCALENDAR' && calName && !calendars.includes(calName)) calendars.push(calName);
       // 짝이 맞는 BEGIN까지 pop
       const idx = stack.lastIndexOf(comp);
       if (idx >= 0) stack.length = idx;
