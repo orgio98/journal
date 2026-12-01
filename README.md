@@ -7,7 +7,7 @@ GitHub Pages로 배포하고 iPhone/iPad Safari에서 **홈 화면에 추가**�
 
 | 화면 | 내용 |
 |---|---|
-| 🗓️ 캘린더 | 네이버 일정(반복·종일·여러 날) + 방문장소 + 일기를 한 달력에. 좌우 스와이프로 월 이동, 일정 → "장소로 기록"/"일기에 넣기" |
+| 🗓️ 캘린더 | 네이버 일정(CalDAV · 반복·종일·여러 날) + 방문장소 + 일기를 한 달력에. 좌우 스와이프로 월 이동, 일정 → "장소로 기록"/"일기에 넣기" |
 | 📝 다이어리 | 노션식 블록 에디터: `/` 슬래시 메뉴, `# ` `## ` `- ` `[] ` `> ` `---` 단축키, Enter 분할·Backspace 병합, 블록 이동/전환/복제, 사진(여러 장)·장소·일정 블록, 아이콘·커버·기분·태그 |
 | 📍 방문장소 | 사진 여러 장, 첫 사진의 촬영일·GPS 자동 입력, 별점·재방문 의사, 방문 횟수, 정렬·검색, 네이버 지도 바로가기, 수정·삭제 |
 | 📚 타임라인 | 일기+장소 통합 피드, 다중 단어 검색, "지난 오늘" |
@@ -30,24 +30,41 @@ GitHub → `orgio98/journal` → **Settings › Pages** → Source: `Deploy from
 1. 새 레포 `journal-data` 생성 — **Private**, README 포함 체크
 2. GitHub › Settings › Developer settings › **Fine-grained tokens** › Generate new token
    - Repository access: *Only select repositories* → `journal-data`
-   - Permissions › Repository › **Contents: Read and write**
+   - Repository permissions:
+     - **Contents: Read and write** (필수 — 일기·사진 동기화)
+     - **Actions: Read and write** (권장 — 앱의 📅 버튼으로 네이버 일정 즉시 갱신)
+     - **Workflows: Read and write** (권장 — 앱에서 네이버 연동 원클릭 설치)
 3. 앱 ⚙️ 설정 › GitHub 동기화에 `orgio98/journal-data` 와 토큰 입력 → **연결 확인**(공개 레포면 경고가 뜹니다) → 저장
 
 데이터 구조:
 ```
 journal-data/
-├─ data/journal.json        일기·장소 (사진 제외, 텍스트만)
-└─ photos/YYYYMM/<id>.jpg   사진 (긴 변 1280px JPEG로 최적화)
+├─ data/journal.json            일기·장소 (사진 제외, 텍스트만)
+├─ data/naver.ics               네이버 일정 (Actions가 매시간 갱신)
+├─ data/naver-status.json       네이버 수집 상태·오류
+├─ photos/YYYYMM/<id>.jpg       사진 (긴 변 1280px JPEG로 최적화)
+├─ scripts/naver_caldav.py      네이버 CalDAV 수집 스크립트
+└─ .github/workflows/naver-calendar.yml
 ```
 
-### 3. 네이버 캘린더 (선택)
-1. PC 네이버 캘린더에서 가져올 캘린더의 **iCal 주소**를 복사합니다(캘린더 설정/공유 메뉴). 여러 캘린더 가능.
-2. [script.google.com](https://script.google.com) 새 프로젝트에 `apps-script/Code.gs` 붙여넣기
-3. `setup()` 안 `ICAL_URLS`에 주소 입력 → `setup` 실행 → 로그의 **ACCESS_KEY** 복사
-4. **배포 › 새 배포 › 웹 앱** (실행: 나 / 액세스: 모든 사용자) → `/exec` URL 복사
-5. 앱 ⚙️ 설정 › 네이버 캘린더에 URL과 ACCESS_KEY 입력 → **저장 후 불러오기**
+### 3. 네이버 캘린더
+네이버 캘린더는 **iCal 구독 주소를 제공하지 않고 CalDAV만 지원**합니다. 브라우저나 Apps Script로는 CalDAV를 읽을 수 없어서,
+데이터 레포의 **GitHub Actions**가 매시간 CalDAV로 일정을 읽어 `data/naver.ics`로 저장하고, 앱은 동기화 토큰으로 그 파일을 읽습니다.
 
-일정은 앱을 열 때 30분이 지났으면 자동 갱신되고, 상단 📅 버튼으로 즉시 갱신할 수 있습니다.
+1. **네이버 애플리케이션 비밀번호 만들기** — 네이버 › 내정보 › 보안설정에서 **2단계 인증**을 켠 뒤, 같은 화면의 **애플리케이션 비밀번호 관리**에서 새 비밀번호를 생성합니다. (로그인 비밀번호로는 CalDAV 접속이 거부됩니다)
+2. **연동 설치** — 앱 ⚙️ 설정 › 네이버 캘린더 › **① 연동 설치**. 토큰에 Workflows 권한이 없다면 수동으로:
+   - 이 레포의 `naver-sync/naver_caldav.py` → `journal-data`의 `scripts/naver_caldav.py`
+   - 이 레포의 `naver-sync/naver-calendar.yml` → `journal-data`의 `.github/workflows/naver-calendar.yml`
+   (GitHub 웹에서 *Add file › Create new file* 후 내용 붙여넣기)
+3. **시크릿 등록** — `journal-data` › Settings › Secrets and variables › Actions › New repository secret
+   - `NAVER_ID` : 네이버 아이디(@ 앞부분)
+   - `NAVER_APP_PASSWORD` : 1번에서 만든 애플리케이션 비밀번호
+   - `EXTRA_ICAL_URLS` (선택) : 함께 볼 다른 캘린더의 iCal 주소(예: 구글 캘린더 비공개 주소), 여러 개는 줄바꿈으로
+4. `journal-data` › **Actions** 탭 › *naver-calendar* › **Run workflow**로 첫 실행 → 초록색이면 성공. 이후 앱의 📅 버튼을 누르면 갱신됩니다.
+
+- 기본으로 과거 2년 ~ 앞으로 400일의 일정을 가져옵니다(`PAST_DAYS`, `FUTURE_DAYS` 시크릿으로 조절).
+- 실패하면 앱 캘린더 하단과 설정에 오류가 표시되고, Actions 실행 기록에서 자세한 로그를 볼 수 있습니다.
+- 비공개 레포의 Actions는 무료 플랜 기준 월 2,000분이 제공되며, 매시간 실행은 월 약 720분을 씁니다.
 
 ### 4. 이전 버전에서 옮기기
 같은 주소(`orgio98.github.io`)에서 쓰던 구버전 데이터는 첫 실행 때 **자동으로** 옮겨집니다(샘플 데이터·빈 일기 제외).
@@ -62,7 +79,7 @@ assets/ics.js         iCal 파서 + 반복 일정 전개 (순수 모듈)
 assets/model.js       데이터 모델 · 병합 규칙 · 구버전 변환 (순수 모듈)
 assets/store.js       IndexedDB
 assets/sync.js        GitHub Contents API
-apps-script/Code.gs   네이버 iCal 프록시
+naver-sync/           네이버 CalDAV 수집 스크립트 + 워크플로 (데이터 레포에 설치)
 sw.js                 서비스 워커
 tests/                단위 테스트 (npm test)
 ```
