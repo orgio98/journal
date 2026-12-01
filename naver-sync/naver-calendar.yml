@@ -1,0 +1,42 @@
+# 여백의 기록 — 네이버 캘린더 동기화 (비공개 데이터 레포의 .github/workflows/ 에 둡니다)
+name: naver-calendar
+
+on:
+  schedule:
+    - cron: '17 * * * *'   # 매시 17분 (GitHub 사정에 따라 몇 분 늦을 수 있음)
+  workflow_dispatch:        # 앱의 📅 버튼으로 즉시 실행
+
+permissions:
+  contents: write
+
+concurrency:
+  group: naver-calendar
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Naver CalDAV
+        run: python3 scripts/naver_caldav.py
+        env:
+          NAVER_ID: ${{ secrets.NAVER_ID }}
+          NAVER_APP_PASSWORD: ${{ secrets.NAVER_APP_PASSWORD }}
+          EXTRA_ICAL_URLS: ${{ secrets.EXTRA_ICAL_URLS }}
+
+      - name: Commit
+        if: always()
+        run: |
+          git add data/naver.ics data/naver-status.json 2>/dev/null || true
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git config user.name "yeobaek-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "naver calendar update"
+          for i in 1 2 3; do
+            git push && exit 0
+            git pull --rebase
+          done
+          exit 1

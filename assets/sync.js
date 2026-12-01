@@ -116,6 +116,31 @@ export class GitHubRepo {
     }
   }
 
+  /** 텍스트 파일 읽기 → { sha, text } | null */
+  async getText(path) {
+    let meta;
+    try { meta = await this.req(`/contents/${path}`); } catch (e) {
+      if (e.status === 404) return null;
+      throw e;
+    }
+    if (meta.encoding === 'base64' && meta.content) return { sha: meta.sha, text: b64ToUtf8(meta.content) };
+    const res = await this.req(`/contents/${path}`, { accept: 'application/vnd.github.raw', raw: true });
+    return { sha: meta.sha, text: await res.text() };
+  }
+
+  /** 텍스트 파일 생성/갱신(기존 sha 자동 조회) */
+  async putText(path, text, message) {
+    let sha;
+    try { sha = (await this.req(`/contents/${path}`)).sha; } catch (e) { if (e.status !== 404) throw e; }
+    await this.req(`/contents/${path}`, { method: 'PUT', body: { message, content: utf8ToB64(text), ...(sha ? { sha } : {}) } });
+  }
+
+  /** 워크플로 즉시 실행(토큰에 Actions 쓰기 권한 필요) */
+  async dispatch(workflowFile) {
+    const info = await this.req('');
+    await this.req(`/actions/workflows/${workflowFile}/dispatches`, { method: 'POST', body: { ref: info.default_branch || 'main' } });
+  }
+
   /** 사진 업로드. 이미 있으면(422) 성공으로 간주 */
   async putPhoto(id, dataUrl) {
     const b64 = String(dataUrl).split(',')[1];
