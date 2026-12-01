@@ -8,7 +8,7 @@ import {
 import { GitHubRepo, SyncError, fetchLegacyGist } from './sync.js';
 import { readExifFromFile, groupVisits } from './exif.js';
 
-const APP_VERSION = '4.1.0';
+const APP_VERSION = '4.1.1';
 const LEGACY_DATA_KEY = 'yeobaek_unified_journal_v3';
 const LEGACY_CFG_KEY = 'yeobaek_unified_cfg_v3';
 const NAVER_TTL = 30 * 60 * 1000;
@@ -577,8 +577,8 @@ function renderCalendar() {
     const dia = liveDiary(k);
     const chips = [
       ...evs.map(o => `<span class="chip ${calColor(o.calendar)}">${esc(o.title)}</span>`),
-      ...pls.map(pl => `<span class="chip chip-place">📍${esc(pl.name)}</span>`),
-      ...(dia ? [`<span class="chip chip-diary">${esc(dia.icon || '📝')} ${esc(dia.title || '일기')}</span>`] : [])
+      ...pls.map(pl => `<span class="chip chip-place"><span class="chip-ico">📍</span>${esc(pl.name)}</span>`),
+      ...(dia ? [`<span class="chip chip-diary"><span class="chip-ico">${esc(dia.icon || '📝')} </span>${esc(dia.title || '일기')}</span>`] : [])
     ];
     const hasPhoto = pls.some(pl => (pl.photos || []).length) || (dia && diaryPhotoIds(dia).length);
     const shown = chips.slice(0, 2).join('') + (chips.length > 2 ? `<span class="chip-more">+${chips.length - 2}</span>` : '');

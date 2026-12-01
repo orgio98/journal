@@ -183,9 +183,11 @@ body.kb-open .bottom-nav { transform: translateY(110%); }
 .cal-cell:hover { background: var(--hover); }
 .cal-cell.other { opacity: 0.4; }
 .cal-cell.selected { border: 2px solid var(--accent); padding: 3px; background: var(--surface); }
-.cal-num { font-size: 12px; font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
+/* 날짜 숫자는 절대 줄바꿈하지 않고(15 → 1/5 방지), 📷 표시는 칸 오른쪽 위 모서리에 겹쳐 배치 */
+.cal-cell { position: relative; }
+.cal-num { font-size: 12px; font-weight: 700; display: block; white-space: nowrap; overflow-wrap: normal; word-break: keep-all; line-height: 20px; min-height: 20px; }
 .cal-num .today { background: var(--danger); color: #fff; border-radius: 50%; width: 20px; height: 20px; display: inline-grid; place-items: center; font-size: 11px; }
-.cal-num .cam { font-size: 9px; }
+.cal-num .cam { position: absolute; top: 3px; right: 3px; font-size: 9px; line-height: 1; }
 .chip {
   font-size: 10px; font-weight: 600; padding: 0 4px; border-radius: 4px; line-height: 16px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -196,6 +198,8 @@ body.kb-open .bottom-nav { transform: translateY(110%); }
 @media (max-width: 520px) {
   .cal-cell { min-height: 62px; }
   .chip { font-size: 9px; line-height: 14px; padding: 0 3px; }
+  .chip-ico { display: none; } /* 좁은 칸에서는 아이콘 대신 이름을 보여줌(색으로 구분) */
+  .cal-num .cam { font-size: 8px; top: 2px; right: 2px; }
 }
 
 .day-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }
