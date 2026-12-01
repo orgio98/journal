@@ -6,12 +6,12 @@ import {
   referencedPhotoIds, mergeMaps, pruneTombstones, convertLegacy
 } from './model.js';
 import { GitHubRepo, SyncError, fetchLegacyGist } from './sync.js';
+import { readExifFromFile, groupVisits } from './exif.js';
 
-const APP_VERSION = '4.0.2';
+const APP_VERSION = '4.1.0';
 const LEGACY_DATA_KEY = 'yeobaek_unified_journal_v3';
 const LEGACY_CFG_KEY = 'yeobaek_unified_cfg_v3';
 const NAVER_TTL = 30 * 60 * 1000;
-const EXIFR_URL = 'https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/lite.umd.js';
 
 const COVERS = [
   'linear-gradient(120deg, #E0C3FC 0%, #8EC5FC 100%)',
@@ -226,49 +226,57 @@ async function addPhotoFromFile(file, dateKey) {
   return id;
 }
 
-let exifrPromise;
-function loadExifr() {
-  if (window.exifr) return Promise.resolve(window.exifr);
-  if (!exifrPromise) {
-    exifrPromise = new Promise(resolve => {
-      const s = document.createElement('script');
-      s.src = EXIFR_URL;
-      s.async = true;
-      s.onload = () => resolve(window.exifr || null);
-      s.onerror = () => { exifrPromise = null; resolve(null); };
-      document.head.appendChild(s);
-      setTimeout(() => resolve(window.exifr || null), 8000);
-    });
-  }
-  return exifrPromise;
-}
-async function readExif(file) {
-  const ex = await loadExifr();
-  if (!ex) return {};
-  const out = {};
+// 역지오코딩(OpenStreetMap Nominatim): 지역명 + 근처 장소명/종류 추정. 이용 정책상 초당 1회 이하로 호출
+let lastGeo = 0;
+const geoCache = new Map();
+const OSM_CAT = [
+  [/^(amenity):(restaurant|cafe|fast_food|bar|pub|food_court|ice_cream|bakery)$|^shop:(bakery|coffee|pastry|deli|confectionery)$/, '식당/카페'],
+  [/^(amenity):(theatre|arts_centre|cinema|concert_hall|library)$|^tourism:(museum|gallery|artwork)$/, '공연/전시/문화'],
+  [/^tourism:(hotel|guest_house|hostel|motel|apartment|camp_site|chalet)$/, '숙소/여행'],
+  [/^tourism:|^leisure:(park|garden|nature_reserve)|^historic:|^natural:/, '관광지/명소'],
+  [/^shop:|^amenity:marketplace$/, '쇼핑/기타']
+];
+async function reverseGeocode(lat, lon) {
+  const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+  if (geoCache.has(key)) return geoCache.get(key);
+  const wait = 1100 - (Date.now() - lastGeo);
+  if (wait > 0) await sleep(wait);
+  lastGeo = Date.now();
+  const out = { region: '', name: '', category: '' };
   try {
-    const meta = await ex.parse(file, ['DateTimeOriginal', 'CreateDate']);
-    const dt = meta && (meta.DateTimeOriginal || meta.CreateDate);
-    if (dt instanceof Date && !isNaN(dt)) out.date = localDateKey(dt.getTime());
-  } catch { /* noop */ }
-  try {
-    const g = await ex.gps(file);
-    if (g && Number.isFinite(g.latitude) && Number.isFinite(g.longitude)) { out.lat = g.latitude; out.lon = g.longitude; }
-  } catch { /* noop */ }
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&zoom=18&addressdetails=1&accept-language=ko`;
+    const res = await fetch(url);
+    if (!res.ok) return out;
+    const j = await res.json();
+    const a = j.address || {};
+    const short = (x) => String(x || '').replace(/(특별자치시|특별자치도|특별시|광역시)$/, '').replace(/^(경기|강원|충청북|충청남|전라북|전라남|경상북|경상남)도$/, '$1');
+    // 예: 서울특별시 송파구 → '서울 송파구', 경기도 성남시 분당구 → '경기 성남시 분당구'
+    const parts = [a.province || a.state, a.city, a.borough || a.city_district || a.county || a.town]
+      .map(short).filter(Boolean);
+    out.region = parts.filter((v, i) => parts.indexOf(v) === i).join(' ');
+    // 도로·행정구역이 아닌 '장소'일 때만 이름으로 사용
+    const cls = `${j.category || j.class || ''}:${j.type || ''}`;
+    if (j.name && !/^(highway|boundary|place|landuse|railway|building:yes)/.test(cls)) out.name = j.name;
+    for (const [re, cat] of OSM_CAT) if (re.test(cls)) { out.category = cat; break; }
+    geoCache.set(key, out);
+  } catch { /* 오프라인 등 */ }
   return out;
 }
-async function reverseGeocode(lat, lon) {
-  try {
-    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&zoom=14&accept-language=ko`;
-    const res = await fetch(url);
-    if (!res.ok) return '';
-    const a = (await res.json()).address || {};
-    const short = (s) => String(s || '').replace(/(특별자치시|특별자치도|특별시|광역시)$/, '').replace(/^(경기|강원|충청북|충청남|전라북|전라남|경상북|경상남)도$/, '$1');
-    const top = short(a.province || a.state || a.city || '');
-    const mid = a.city && a.city !== (a.province || a.state) ? a.city : (a.borough || a.city_district || a.county || a.town || '');
-    const sub = a.borough && a.city ? a.borough : '';
-    return [top, mid !== top ? mid : '', sub].filter(Boolean).filter((v, i, arr) => arr.indexOf(v) === i).join(' ').trim();
-  } catch { return ''; }
+
+const EXIF_HINT = 'iPhone은 사진 보관함에서 고를 때 위치를 빼고 보낼 수 있어요. 선택 화면 상단 "옵션"에서 위치 포함을 켜거나, "파일"에서 선택해 보세요.';
+
+/** 사진 여러 장 → 압축 저장 + EXIF. 반환 [{id, date, time, lat, lon, hasExif}] */
+async function importPhotos(files, fallbackDate, onProgress) {
+  const out = [];
+  for (let i = 0; i < files.length; i++) {
+    onProgress && onProgress(i + 1, files.length);
+    try {
+      const ex = await readExifFromFile(files[i]);
+      const id = await addPhotoFromFile(files[i], ex.date || fallbackDate);
+      out.push({ id, ...ex });
+    } catch (e) { toast(e.message); }
+  }
+  return out;
 }
 
 /* ───────────────────────── 파일 선택 ───────────────────────── */
@@ -614,7 +622,7 @@ function renderDayPanel() {
   let html = `<div class="day-head">
     <div><div class="day-title">${fmtLong(k).replace(/^\d+년 /, '')}</div>
     <div class="muted small">${isToday ? '오늘 · ' : ''}일정 ${evs.length} · 장소 ${pls.length} · 일기 ${dia ? '1' : '0'}</div></div>
-    <div class="row"><button class="btn" data-act="newPlace">+ 장소</button><button class="btn btn-primary" data-act="openDiary" data-date="${k}">📝 ${dia ? '일기' : '일기 쓰기'}</button></div>
+    <div class="row"><button class="btn" data-act="photoAutoRecord" aria-label="사진으로 장소 자동 기록" title="사진으로 자동 기록">📷</button><button class="btn" data-act="newPlace">+ 장소</button><button class="btn btn-primary" data-act="openDiary" data-date="${k}">📝 ${dia ? '일기' : '일기 쓰기'}</button></div>
   </div>`;
   if (!evs.length && !pls.length && !dia) html += `<div class="empty">이 날의 일정이나 기록이 없습니다.</div>`;
   for (const o of evs) {
@@ -1084,29 +1092,73 @@ function pmAddPhotos() {
   pickFiles(async (files) => {
     if (!files.length) return;
     const m = S.pm;
-    m.exifMsg = '⏳ 사진 최적화 · EXIF 분석 중…';
+    m.exifMsg = '⏳ 사진 최적화 · 촬영 정보 분석 중…';
     drawPlaceModal();
     const firstNew = m.photos.length === 0;
-    let exif = {};
-    for (let i = 0; i < files.length; i++) {
-      try {
-        const [id, ex] = await Promise.all([addPhotoFromFile(files[i], m.date), i === 0 ? readExif(files[i]) : Promise.resolve({})]);
-        if (!S.pm || S.pm !== m) return;
-        m.photos.push(id);
-        if (i === 0) exif = ex;
-      } catch (e) { toast(e.message); }
-    }
+    const items = await importPhotos(files, m.date);
+    if (S.pm !== m) return;
+    m.photos.push(...items.map(x => x.id));
+    const withDate = items.find(x => x.date);
+    const withGps = items.find(x => x.lat != null);
     const tags = [];
-    if (exif.date && (firstNew || !m.dateTouched)) { m.date = exif.date; tags.push(`촬영일 ${exif.date}`); }
-    if (exif.lat != null) {
-      m.lat = exif.lat; m.lon = exif.lon;
-      if (!m.region) { const r = await reverseGeocode(exif.lat, exif.lon); if (r) { m.region = r; tags.push(`위치 ${r}`); } else tags.push('GPS 좌표 인식'); }
-      else tags.push('GPS 좌표 저장');
+    if (withDate && (firstNew || !m.dateTouched)) { m.date = withDate.date; tags.push(`촬영일 ${withDate.date}`); }
+    if (withGps) {
+      m.lat = withGps.lat; m.lon = withGps.lon;
+      m.exifMsg = '⏳ 위치로 장소 찾는 중…';
+      drawPlaceModal();
+      const g = await reverseGeocode(withGps.lat, withGps.lon);
+      if (S.pm !== m) return;
+      if (g.region && !m.region) { m.region = g.region; tags.push(`지역 ${g.region}`); }
+      if (g.name && !m.name.trim()) { m.name = g.name; tags.push(`장소 ${g.name}`); }
+      if (g.category && m.isNew && !m.catTouched) m.category = g.category;
+      if (!g.region && !g.name) tags.push('GPS 좌표 저장');
     }
-    m.exifMsg = tags.length ? `✓ 자동 입력: ${tags.join(' · ')}` : '✓ 사진 최적화 완료 (촬영일/위치 정보 없음)';
-    if (S.pm === m) drawPlaceModal();
+    m.exifMsg = tags.length
+      ? `✓ 자동 입력: ${tags.join(' · ')}`
+      : items.some(x => x.hasExif) ? `사진에 위치 정보가 없습니다. ${EXIF_HINT}` : `사진에 촬영 정보(EXIF)가 없습니다. ${EXIF_HINT}`;
+    drawPlaceModal();
   });
 }
+
+/** 📷 사진으로 기록: 사진을 방문 단위로 묶어 장소 기록을 자동 생성 */
+function photoAutoRecord() {
+  pickFiles(async (files) => {
+    if (!files.length) return;
+    toast(`사진 ${files.length}장 분석 중…`, 60000);
+    const items = await importPhotos(files, S.sel, (i, n) => toast(`사진 분석 중 ${i}/${n}`, 60000));
+    if (!items.length) return toast('사진을 불러오지 못했습니다.');
+    const groups = groupVisits(items);
+    const created = [];
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi];
+      const gps = g.find(x => x.lat != null);
+      const date = (g.find(x => x.date) || {}).date || S.sel;
+      let geo = { region: '', name: '', category: '' };
+      if (gps) { toast(`장소 찾는 중 ${gi + 1}/${groups.length}`, 60000); geo = await reverseGeocode(gps.lat, gps.lon); }
+      const time = (g.find(x => x.time) || {}).time || '';
+      const rec = {
+        id: rid('pl'), date, category: geo.category || '쇼핑/기타',
+        name: geo.name || (geo.region ? `${geo.region} 방문` : `사진 기록${time ? ' ' + time : ''}`),
+        region: geo.region, address: '', lat: gps ? gps.lat : null, lon: gps ? gps.lon : null,
+        highlight: '', rating: 0, revisit: 0, photos: g.map(x => x.id), needsReview: !geo.name
+      };
+      savePlaceRecord(rec);
+      created.push(rec);
+    }
+    const noInfo = items.every(x => !x.date && x.lat == null);
+    if (S.view === 'places') renderPlaces(); else render();
+    if (created.length === 1) {
+      openPlaceModal({ id: created[0].id });
+      S.pm.exifMsg = noInfo ? `사진에 촬영 정보가 없어 오늘 날짜로 기록했습니다. ${EXIF_HINT}`
+        : `✓ 자동 기록됨: ${created[0].date}${created[0].region ? ' · ' + created[0].region : ''}${created[0].needsReview ? ' · 장소명을 확인해 주세요' : ''}`;
+      drawPlaceModal();
+      toast('방문장소를 자동 기록했습니다.');
+    } else {
+      toast(`방문장소 ${created.length}곳을 자동 기록했습니다.${created.some(c => c.needsReview) ? ' 이름이 없는 곳은 눌러서 수정하세요.' : ''}`, 4500);
+    }
+  });
+}
+
 function pmSave() {
   const m = S.pm;
   if (!m.name.trim()) { toast('장소명을 입력해 주세요.'); $('#pmName').focus(); return; }
@@ -1114,7 +1166,7 @@ function pmSave() {
     id: m.id, date: m.date || S.sel, name: m.name.trim(), category: m.category, region: m.region.trim(),
     address: m.address || '', lat: m.lat, lon: m.lon, highlight: m.highlight.trim(),
     rating: m.rating || 0, revisit: m.revisit || 0, photos: m.photos
-  };
+  };  // 저장하면 '확인 필요' 표시 해제
   savePlaceRecord(rec);
   const insertAfter = m.insertAfter;
   closeModal();
@@ -1143,6 +1195,7 @@ function renderPlaces() {
   el.innerHTML = `
   <div class="toolbar">
     <input class="search" id="placeQ" type="search" placeholder="장소명, 지역, 하이라이트 검색" value="${esc(S.placeQ)}" />
+    <button class="btn" data-act="photoAutoRecord" title="사진의 촬영일·위치로 자동 기록">📷 사진으로</button>
     <button class="btn btn-primary" data-act="newPlace">+ 기록</button>
   </div>
   <div class="filter-bar">
@@ -1162,7 +1215,7 @@ function renderPlaces() {
     return `<div class="place-card" data-act="editPlace" data-id="${esc(p.id)}">
       ${ph[0] ? `<div class="photo-count">${photoImg(ph[0], 'place-cover')}${ph.length > 1 ? `<span class="n">+${ph.length - 1}</span>` : ''}</div>` : ''}
       <div class="place-body">
-        <div class="row" style="align-items:flex-start"><div class="place-name" style="flex:1">${esc(p.name)}</div><span class="badge cat-${catIdx(p.category)}">${esc(p.category)}</span></div>
+        <div class="row" style="align-items:flex-start"><div class="place-name" style="flex:1">${esc(p.name)}${p.needsReview ? ' <span class="badge cat-4">이름 확인</span>' : ''}</div><span class="badge cat-${catIdx(p.category)}">${esc(p.category)}</span></div>
         <div class="place-meta">📅 ${esc(p.date)} · 📍 ${esc(p.region || '지역 미지정')}${vc > 1 ? ` · <strong>${vc}회 방문</strong>` : ''}</div>
         ${p.highlight ? `<div class="place-hl clamp3">${esc(p.highlight)}</div>` : ''}
         <div class="place-foot">
@@ -1172,7 +1225,7 @@ function renderPlaces() {
           <a class="btn btn-sm" href="https://map.naver.com/p/search/${encodeURIComponent(`${p.name} ${p.region || ''}`.trim())}" target="_blank" rel="noopener" data-stop>🗺️</a>
         </div>
       </div></div>`;
-  }).join('') : `<div class="empty card">${total ? '조건에 맞는 방문장소가 없습니다.' : '아직 기록한 방문장소가 없습니다.<br/>캘린더에서 날짜를 고르고 <b>+ 장소</b>를 눌러 보세요.'}</div>`}</div>`;
+  }).join('') : `<div class="empty card">${total ? '조건에 맞는 방문장소가 없습니다.' : '아직 기록한 방문장소가 없습니다.<br/><b>📷 사진으로</b>를 누르면 촬영일·위치로 자동 기록됩니다.'}</div>`}</div>`;
   hydratePhotos(el);
 }
 
@@ -1421,7 +1474,8 @@ const actions = {
   // 장소 모달
   pmAddPhoto: () => pmAddPhotos(),
   pmRemovePhoto: (el) => { S.pm.photos.splice(+el.dataset.i, 1); drawPlaceModal(); },
-  pmCat: (el) => { S.pm.category = el.dataset.cat; drawPlaceModal(); },
+  pmCat: (el) => { S.pm.category = el.dataset.cat; S.pm.catTouched = true; drawPlaceModal(); },
+  photoAutoRecord: () => photoAutoRecord(),
   pmRate: (el) => { const n = +el.dataset.n; S.pm.rating = S.pm.rating === n ? 0 : n; drawPlaceModal(); },
   pmRevisit: (el) => { const n = +el.dataset.n; S.pm.revisit = S.pm.revisit === n ? 0 : n; drawPlaceModal(); },
   pmSave: () => pmSave(),
