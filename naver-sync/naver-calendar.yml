@@ -30,7 +30,7 @@ jobs:
       - name: Commit
         if: always()
         run: |
-          git add data/naver.ics data/naver-status.json 2>/dev/null || true
+          git add -A data/
           if git diff --cached --quiet; then echo "no changes"; exit 0; fi
           git config user.name "yeobaek-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
