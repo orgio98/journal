@@ -57,7 +57,9 @@ class Client:
                     continue
                 text = e.read().decode('utf-8', 'replace')[:300]
                 if e.code == 401:
-                    raise CalDAVError('인증 실패(401): NAVER_ID 또는 애플리케이션 비밀번호를 확인하세요.')
+                    realm = e.headers.get('WWW-Authenticate', '')
+                    raise CalDAVError('인증 실패(401): NAVER_ID 또는 애플리케이션 비밀번호를 확인하세요.'
+                                      + (f' [server: {realm[:80]}]' if realm else ''))
                 return e.code, text, url
         raise CalDAVError('리다이렉트가 너무 많습니다.')
 
@@ -199,7 +201,8 @@ def write_if_changed(path, text):
 
 def main():
     user = os.environ.get('NAVER_ID', '').strip().split('@')[0]
-    pw = os.environ.get('NAVER_APP_PASSWORD', '').strip()
+    pw = re.sub(r'\s+', '', os.environ.get('NAVER_APP_PASSWORD', ''))  # 복사 시 섞인 공백·줄바꿈 제거
+    print(f'id_len={len(user)} pw_len={len(pw)}')  # 값은 출력하지 않고 길이만(공백·오타 진단용)
     extra = [u for u in re.split(r'[\s,]+', os.environ.get('EXTRA_ICAL_URLS', '')) if u]
     now = dt.datetime.now(dt.timezone.utc)
     fmt = lambda d: d.strftime('%Y%m%dT%H%M%SZ')
