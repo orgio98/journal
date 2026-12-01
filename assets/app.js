@@ -7,7 +7,7 @@ import {
 } from './model.js';
 import { GitHubRepo, SyncError, fetchLegacyGist } from './sync.js';
 
-const APP_VERSION = '4.0.1';
+const APP_VERSION = '4.0.2';
 const LEGACY_DATA_KEY = 'yeobaek_unified_journal_v3';
 const LEGACY_CFG_KEY = 'yeobaek_unified_cfg_v3';
 const NAVER_TTL = 30 * 60 * 1000;
@@ -1234,7 +1234,7 @@ async function openSettings() {
   $('#modalRoot').innerHTML = `<div class="modal-back" data-act="modalBack"><div class="modal" role="dialog" aria-modal="true" aria-label="설정">
     <h3>⚙️ 설정</h3>
     <h4>☁️ GitHub 동기화 (비공개 데이터 레포)</h4>
-    <div class="field"><label for="cfRepo">데이터 레포</label><input id="cfRepo" value="${esc(c.repo)}" placeholder="orgio98/journal-data" autocapitalize="off" autocorrect="off" spellcheck="false" />
+    <div class="field"><label for="cfRepo">데이터 레포</label><input id="cfRepo" value="${esc(c.repo)}" placeholder="예: 내아이디/journal-data (직접 입력)" autocapitalize="off" autocorrect="off" spellcheck="false" />
       <div class="help">앱을 올린 공개 레포(journal)와 <b>다른 Private 레포</b>를 사용하세요.</div></div>
     <div class="field"><label for="cfToken">Fine-grained 토큰 (해당 레포 Contents: Read and write)</label><input id="cfToken" type="password" value="${esc(c.token)}" placeholder="github_pat_…" autocomplete="off" /></div>
     <label class="toggle"><input type="checkbox" id="cfAuto" ${c.autoSync ? 'checked' : ''} /> 변경 시 자동 동기화</label>
@@ -1445,7 +1445,8 @@ const actions = {
   cfgSave: async () => { await readCfgForm(); closeModal(); setSyncState(syncConfigured() ? 'pending' : 'off'); toast('설정을 저장했습니다.'); if (syncConfigured()) runSync(); },
   cfgTest: async () => {
     await readCfgForm();
-    if (!syncConfigured()) return setCfgStatus('레포와 토큰을 입력하세요.', 'err');
+    if (!S.cfg.repo) { $('#cfRepo').focus(); return setCfgStatus('데이터 레포 칸이 비어 있습니다. 회색 글씨는 예시이니 "아이디/레포이름"을 직접 입력하세요.', 'err'); }
+    if (!S.cfg.token) { $('#cfToken').focus(); return setCfgStatus('토큰 칸이 비어 있습니다.', 'err'); }
     setCfgStatus('확인 중…');
     try {
       const info = await new GitHubRepo(S.cfg).check();

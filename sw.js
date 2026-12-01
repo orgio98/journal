@@ -2,7 +2,7 @@
 // 앱 파일: 네트워크 우선 → 실패 시 캐시 (배포하면 다음 실행에 바로 반영)
 // CDN(exifr): 캐시 우선
 // GitHub API · 지도/지오코딩: 캐시하지 않음
-const VERSION = 'v4.0.1';
+const VERSION = 'v4.0.2';
 const CACHE = `yeobaek-${VERSION}`;
 const SHELL = [
   './', 'index.html', 'assets/app.css', 'assets/app.js', 'assets/ics.js', 'assets/model.js',
