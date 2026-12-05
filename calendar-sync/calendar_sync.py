@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""여백의 기록 — 네이버 캘린더(CalDAV) → data/naver.ics
+"""여백의 기록 — 캘린더 일정 수집 → data/calendar.ics
 
-네이버 캘린더는 iCal 구독 주소를 제공하지 않지만 CalDAV는 지원합니다.
-이 스크립트는 GitHub Actions(비공개 데이터 레포)에서 실행되어, 네이버 CalDAV의 모든 캘린더를
-하나의 .ics 텍스트로 합쳐 data/naver.ics 에 저장합니다. 표준 라이브러리만 사용합니다.
+GitHub Actions(비공개 데이터 레포)에서 실행되어 여러 캘린더의 일정을 하나의 .ics로 합칩니다.
+표준 라이브러리만 사용합니다.
 
-환경 변수 (레포 Settings › Secrets and variables › Actions)
-  NAVER_ID              네이버 아이디(@naver.com 앞부분)
-  NAVER_APP_PASSWORD    네이버 '애플리케이션 비밀번호' (로그인 비밀번호 아님)
-  EXTRA_ICAL_URLS       (선택) 함께 가져올 다른 iCal 주소, 줄바꿈/쉼표로 구분 (예: 구글 캘린더 비공개 주소)
-  PAST_DAYS / FUTURE_DAYS (선택) 가져올 기간, 기본 730 / 400 일
-  CALDAV_URL            (선택) 기본 https://caldav.calendar.naver.com/
+레포 Settings › Secrets and variables › Actions › Repository secrets
+  ICAL_URLS             iCal 주소들(줄바꿈 구분). 예: 구글 캘린더 '비공개 주소(iCal 형식)'
+                        '이름=주소' 형식으로 쓰면 앱에 그 이름으로 표시됩니다.
+                        예) 갤럭시=https://calendar.google.com/calendar/ical/.../basic.ics
+  NAVER_ID, NAVER_APP_PASSWORD   (선택) 네이버 캘린더 CalDAV
+  PAST_DAYS / FUTURE_DAYS        (선택) 보관 기간, 기본 730 / 400일 (반복 일정은 항상 유지)
 """
 import base64
 import datetime as dt
@@ -25,8 +24,8 @@ from urllib.parse import urljoin
 
 DAV = '{DAV:}'
 CAL = '{urn:ietf:params:xml:ns:caldav}'
-OUT_ICS = os.environ.get('OUT_ICS', 'data/naver.ics')
-OUT_STATUS = os.environ.get('OUT_STATUS', 'data/naver-status.json')
+OUT_ICS = os.environ.get('OUT_ICS', 'data/calendar.ics')
+OUT_STATUS = os.environ.get('OUT_STATUS', 'data/calendar-status.json')
 
 
 class CalDAVError(Exception):
@@ -176,14 +175,45 @@ def with_calname(vcal, name):
     return re.sub(r'BEGIN:VCALENDAR\r\n', f'BEGIN:VCALENDAR\r\nX-WR-CALNAME:{safe}\r\n', text, count=1)
 
 
-def fetch_extra(url):
+def fetch_url(url):
     url = re.sub(r'^webcal://', 'https://', url.strip(), flags=re.I)
     req = urllib.request.Request(url, headers={'User-Agent': 'YeobaekJournal/4'})
-    with urllib.request.urlopen(req, timeout=40) as res:
-        text = res.read().decode('utf-8', 'replace')
+    try:
+        with urllib.request.urlopen(req, timeout=60) as res:
+            text = res.read().decode('utf-8', 'replace')
+    except urllib.error.HTTPError as e:
+        hint = ' (주소가 바뀌었거나 재설정됨)' if e.code in (401, 403, 404) else ''
+        raise CalDAVError(f'HTTP {e.code}{hint}') from None
     if 'BEGIN:VCALENDAR' not in text:
         raise CalDAVError('iCal 형식이 아님')
-    return text.strip()
+    return re.sub(r'\r?\n', '\r\n', text.strip())
+
+
+def calname_of(text):
+    m = re.search(r'^X-WR-CALNAME:(.*)$', text, flags=re.M)
+    return m.group(1).strip().replace('\\,', ',') if m else ''
+
+
+def drop_old_events(text, cutoff):
+    """반복 규칙이 없고 cutoff(YYYYMMDD) 이전에 끝난 VEVENT 제거 → 파일 크기 축소"""
+    def keep(m):
+        block = m.group(0)
+        if 'RRULE:' in block or 'RECURRENCE-ID' in block:
+            return block
+        d = re.search(r'^(?:DTEND|DTSTART)[^:\r\n]*:(\d{8})', block, flags=re.M)
+        return block if not d or d.group(1) >= cutoff else ''
+    return re.sub(r'BEGIN:VEVENT\r\n.*?END:VEVENT\r\n', keep, text, flags=re.S)
+
+
+def parse_sources(raw):
+    out = []
+    for i, line in enumerate([x.strip() for x in re.split(r'[\r\n]+', raw or '') if x.strip()], 1):
+        name, url = '', line
+        m = re.match(r'^([^=]{1,40})=(\w+://.+)$', line)
+        if m and '://' not in m.group(1):
+            name, url = m.group(1).strip(), m.group(2).strip()
+        out.append((name, url, i))
+    return out
 
 
 def write_if_changed(path, text):
@@ -202,45 +232,54 @@ def write_if_changed(path, text):
 def main():
     user = os.environ.get('NAVER_ID', '').strip().split('@')[0]
     pw = re.sub(r'\s+', '', os.environ.get('NAVER_APP_PASSWORD', ''))  # 복사 시 섞인 공백·줄바꿈 제거
-    print(f'id_len={len(user)} pw_len={len(pw)}')  # 값은 출력하지 않고 길이만(공백·오타 진단용)
-    extra = [u for u in re.split(r'[\s,]+', os.environ.get('EXTRA_ICAL_URLS', '')) if u]
+    sources = parse_sources(os.environ.get('ICAL_URLS') or os.environ.get('EXTRA_ICAL_URLS', ''))
     now = dt.datetime.now(dt.timezone.utc)
     fmt = lambda d: d.strftime('%Y%m%dT%H%M%SZ')
-    start = fmt(now - dt.timedelta(days=int(os.environ.get('PAST_DAYS', '730'))))
+    past = int(os.environ.get('PAST_DAYS', '730'))
+    start = fmt(now - dt.timedelta(days=past))
     end = fmt(now + dt.timedelta(days=int(os.environ.get('FUTURE_DAYS', '400'))))
+    cutoff = (now - dt.timedelta(days=past)).strftime('%Y%m%d')
 
     parts, cal_status, errors = [], [], []
+
+    # 1) iCal 주소(구글 캘린더 등) — 주소에 비밀 토큰이 있으므로 로그에 절대 출력하지 않음
+    for name, url, i in sources:
+        label = name or f'캘린더 {i}'
+        try:
+            text = drop_old_events(fetch_url(url), cutoff)
+            label = name or calname_of(text) or label
+            if name:
+                text = with_calname(text, name)
+            n = text.count('BEGIN:VEVENT')
+            parts.append(text)
+            cal_status.append({'name': label, 'count': n})
+            print(f'[{label}] events={n}')
+        except Exception as e:  # noqa: BLE001
+            errors.append(f'{label}: {e}')
+
+    # 2) 네이버 CalDAV (선택)
     if user and pw:
         try:
             cli = Client(os.environ.get('CALDAV_URL', 'https://caldav.calendar.naver.com/'), user, pw)
             for cal in discover_calendars(cli):
                 try:
-                    evs = fetch_events(cli, cal['url'], start, end)
+                    evs = fetch_events(cli, cal['url'], start, end, cal['name'])
                     parts += [with_calname(v, cal['name']) for v in evs]
                     cal_status.append({'name': cal['name'], 'count': len(evs)})
                 except CalDAVError as e:
                     errors.append(f"{cal['name']}: {e}")
         except (CalDAVError, urllib.error.URLError, ET.ParseError) as e:
             errors.append(f'네이버: {e}')
-    elif not extra:
-        errors.append('NAVER_ID / NAVER_APP_PASSWORD 시크릿이 설정되지 않았습니다.')
 
-    for i, url in enumerate(extra, 1):
-        try:
-            parts.append(fetch_extra(url))
-            cal_status.append({'name': f'추가 캘린더 {i}', 'count': None})
-        except Exception as e:  # noqa: BLE001
-            errors.append(f'추가 캘린더 {i}: {e}')
+    if not sources and not (user and pw):
+        errors.append('ICAL_URLS 시크릿에 캘린더 iCal 주소(예: 구글 캘린더 비공개 주소)를 등록하세요.')
 
     status = {'ok': not errors, 'calendars': cal_status, 'errors': errors}
+    changed = False
     if parts:
-        ics = '\r\n'.join(parts) + '\r\n'
-        changed = write_if_changed(OUT_ICS, ics)
+        changed = write_if_changed(OUT_ICS, '\r\n'.join(parts) + '\r\n')
         if changed:
             status['updatedAt'] = now.isoformat(timespec='seconds')
-    else:
-        changed = False
-    # 상태 파일: 내용이 바뀐 경우에만 갱신(불필요한 커밋 방지)
     try:
         with open(OUT_STATUS, encoding='utf-8') as f:
             prev = json.load(f)
@@ -250,7 +289,7 @@ def main():
         status['updatedAt'] = prev['updatedAt']
     write_if_changed(OUT_STATUS, json.dumps(status, ensure_ascii=False, indent=1) + '\n')
 
-    print(f'calendars={cal_status} events_blocks={len(parts)} changed={changed} errors={errors}')
+    print(f'calendars={cal_status} changed={changed} errors={errors}')
     if errors and not parts:
         sys.exit(1)
 
