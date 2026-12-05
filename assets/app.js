@@ -8,7 +8,7 @@ import {
 import { GitHubRepo, SyncError, fetchLegacyGist } from './sync.js';
 import { readExifFromFile, groupVisits } from './exif.js';
 
-const APP_VERSION = '4.2.0';
+const APP_VERSION = '4.2.1';
 const LEGACY_DATA_KEY = 'yeobaek_unified_journal_v3';
 const LEGACY_CFG_KEY = 'yeobaek_unified_cfg_v3';
 const NAVER_TTL = 30 * 60 * 1000;
@@ -329,6 +329,7 @@ async function refreshNaver({ silent = false, dispatch = false } = {}) {
       }
       if (ok) {
         toast('캘린더 갱신을 요청했습니다. 1~2분 뒤 반영됩니다.', 3500);
+        S.naver.pendingUntil = Date.now() + 150 * 1000; // 마지막 확인(160초) 때 표시 해제
         [50, 100, 160].forEach(sec => setTimeout(() => refreshNaver({ silent: true }), sec * 1000));
       } else if (!silent) {
         toast(lastErr && lastErr.status === 404 ? '데이터 레포에 캘린더 연동이 설치되지 않았습니다(설정 › 캘린더).' : '즉시 갱신 권한이 없어 최근 저장본을 불러옵니다(토큰에 Actions 권한 필요).', 4000);
@@ -356,7 +357,8 @@ async function refreshNaver({ silent = false, dispatch = false } = {}) {
         warnings: errs,
         error: ''
       };
-      if (changed) occCache.clear();
+      if (changed) { occCache.clear(); if (!dispatch) S.naver.pendingUntil = 0; }
+      if ((S.naver.pendingUntil || 0) && Date.now() > S.naver.pendingUntil) S.naver.pendingUntil = 0;
     }
     await store.kvSet('naver', S.naver);
     if (S.view === 'calendar') renderCalendar();
@@ -594,11 +596,15 @@ function renderCalendar() {
   }
 
   const nv = S.naver;
-  const naverLine = !syncConfigured() || (!nv.fetchedAt && !nv.events.length)
+  const pending = (nv.pendingUntil || 0) > Date.now();
+  const refreshBtn = `<button class="btn btn-sm" data-act="refreshNaver" ${pending ? 'disabled' : ''} title="캘린더 일정을 지금 다시 가져오기">${pending ? '⏳ 갱신 중' : '↻ 새로고침'}</button>`;
+  const naverLine = !syncConfigured()
     ? `<button class="btn btn-sm btn-ghost muted" data-act="openSettings">캘린더 연결하기 →</button>`
-    : nv.error
-      ? `<button class="btn btn-sm btn-ghost" style="color:var(--danger);white-space:normal;text-align:left" data-act="openSettings">캘린더 일정: ${esc(nv.error)}</button>`
-      : `<span class="small muted">캘린더 일정 ${nv.events.length}건 · ${nv.updatedAt ? `${ago(nv.updatedAt)} 변경` : `${ago(nv.fetchedAt)} 확인`}${nv.warnings.length ? ' · ⚠️ 일부 캘린더 오류' : ''}</span>`;
+    : (!nv.fetchedAt && !nv.events.length && !nv.error)
+      ? `<button class="btn btn-sm btn-ghost muted" style="flex:1;text-align:left" data-act="openSettings">캘린더 연결하기 →</button>` + refreshBtn
+    : (nv.error
+      ? `<button class="btn btn-sm btn-ghost" style="color:var(--danger);white-space:normal;text-align:left;flex:1" data-act="openSettings">캘린더 일정: ${esc(nv.error)}</button>`
+      : `<span class="small muted" style="flex:1">캘린더 일정 ${nv.events.length}건 · ${nv.updatedAt ? `${ago(nv.updatedAt)} 변경` : `${ago(nv.fetchedAt)} 확인`}${nv.warnings.length ? ' · ⚠️ 일부 캘린더 오류' : ''}</span>`) + refreshBtn;
 
   el.innerHTML = `
   <div class="cal-layout">
@@ -1181,8 +1187,10 @@ function pmSave() {
   else render();
 }
 function closeModal() {
+  const wasSettings = !!$('#cfRepo');
   $('#modalRoot').innerHTML = '';
   S.pm = null;
+  if (wasSettings && S.view === 'calendar') renderCalendar(); // 설정 변경(연결 등)을 화면에 반영
 }
 
 /* ───────────────────────── 렌더링: 방문장소 ───────────────────────── */
@@ -1504,7 +1512,7 @@ const actions = {
   refreshNaver: () => refreshNaver({ dispatch: true }),
   openSettings: () => openSettings(),
   // 설정
-  cfgSave: async () => { await readCfgForm(); closeModal(); setSyncState(syncConfigured() ? 'pending' : 'off'); toast('설정을 저장했습니다.'); if (syncConfigured()) runSync(); },
+  cfgSave: async () => { await readCfgForm(); closeModal(); setSyncState(syncConfigured() ? 'pending' : 'off'); toast('설정을 저장했습니다.'); if (syncConfigured()) { runSync(); refreshNaver({ silent: true }); } else render(); },
   cfgTest: async () => {
     await readCfgForm();
     if (!S.cfg.repo) { $('#cfRepo').focus(); return setCfgStatus('데이터 레포 칸이 비어 있습니다. 회색 글씨는 예시이니 "아이디/레포이름"을 직접 입력하세요.', 'err'); }

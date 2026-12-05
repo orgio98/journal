@@ -32,7 +32,7 @@ GitHub → `orgio98/journal` → **Settings › Pages** → Source: `Deploy from
    - Repository access: *Only select repositories* → `journal-data`
    - Repository permissions:
      - **Contents: Read and write** (필수 — 일기·사진 동기화)
-     - **Actions: Read and write** (권장 — 앱의 📅 버튼으로 캘린더 즉시 갱신)
+     - **Actions: Read and write** (권장 — 캘린더 화면의 ↻ 새로고침으로 즉시 갱신)
      - **Workflows: Read and write** (권장 — 앱에서 캘린더 연동 원클릭 설치)
 3. 앱 ⚙️ 설정 › GitHub 동기화에 `orgio98/journal-data` 와 토큰 입력 → **연결 확인**(공개 레포면 경고가 뜹니다) → 저장
 
@@ -67,7 +67,7 @@ journal-data/
      갤럭시=https://calendar.google.com/calendar/ical/....../basic.ics
      가족=https://calendar.google.com/calendar/ical/....../basic.ics
      ```
-4. `journal-data` › **Actions** › *calendar-sync* › **Run workflow**로 첫 실행 → 초록색이면 성공. 이후 앱의 📅 버튼으로 갱신.
+4. `journal-data` › **Actions** › *calendar-sync* › **Run workflow**로 첫 실행 → 초록색이면 성공. 이후 캘린더 화면 아래 ↻ 새로고침으로 즉시 갱신.
 
 - 과거 2년 ~ 앞으로 400일의 일정을 보관합니다(반복 일정은 항상 유지, `PAST_DAYS`·`FUTURE_DAYS` 시크릿으로 조절).
 - 네이버 캘린더(CalDAV)도 계속 지원합니다: `NAVER_ID`, `NAVER_APP_PASSWORD` 시크릿을 추가하면 함께 가져옵니다.
