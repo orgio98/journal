@@ -9,7 +9,7 @@ import { GitHubRepo, SyncError, fetchLegacyGist } from './sync.js';
 import { readExifFromFile, groupVisits } from './exif.js';
 import { eventsInRange, normalizeEvent, buildICS, ALARMS_TIMED, ALARMS_ALLDAY, alarmLabel } from './events.js';
 
-const APP_VERSION = '4.3.0';
+const APP_VERSION = '4.3.1';
 const LEGACY_DATA_KEY = 'yeobaek_unified_journal_v3';
 const LEGACY_CFG_KEY = 'yeobaek_unified_cfg_v3';
 const NAVER_TTL = 30 * 60 * 1000;

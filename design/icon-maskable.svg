@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" fill="#FFF5F2"/>
+<g transform="translate(256 256) scale(0.78) translate(-256 -256)">
+  <!-- 그림자 -->
+  <ellipse cx="262" cy="440" rx="138" ry="18" fill="#2F3437" opacity="0.10"/>
+  <g transform="rotate(-9 256 256)">
+    <!-- 다이어리 표지 -->
+    <rect x="124" y="74" width="264" height="352" rx="36" fill="#F6AFBE" stroke="#2F3437" stroke-width="14"/>
+    <!-- 속지 -->
+    <rect x="150" y="100" width="212" height="300" rx="20" fill="#FFE8EC"/>
+    <!-- 책갈피 리본 -->
+    <path d="M300 66 h34 v86 l-17 -14 l-17 14 z" fill="#79C7A7" stroke="#2F3437" stroke-width="10" stroke-linejoin="round"/>
+    <!-- 줄글 -->
+    <rect x="178" y="176" width="92"  height="15" rx="7.5" fill="#2F3437"/>
+    <rect x="178" y="222" width="150" height="15" rx="7.5" fill="#2F3437"/>
+    <rect x="178" y="268" width="126" height="15" rx="7.5" fill="#2F3437"/>
+    <rect x="178" y="314" width="82"  height="15" rx="7.5" fill="#2F3437"/>
+    <!-- 작은 꽃 -->
+    <g transform="translate(312 186)">
+      <circle cx="0" cy="-15" r="11" fill="#F27BA0"/>
+      <circle cx="14.3" cy="-4.6" r="11" fill="#F27BA0"/>
+      <circle cx="8.8" cy="12.1" r="11" fill="#F27BA0"/>
+      <circle cx="-8.8" cy="12.1" r="11" fill="#F27BA0"/>
+      <circle cx="-14.3" cy="-4.6" r="11" fill="#F27BA0"/>
+      <circle cx="0" cy="0" r="7" fill="#FFD166"/>
+    </g>
+    <!-- 잎 줄기 -->
+    <path d="M318 384 C 312 352, 326 330, 322 300" fill="none" stroke="#8A9A92" stroke-width="7" stroke-linecap="round"/>
+    <ellipse cx="300" cy="352" rx="18" ry="9" transform="rotate(-35 300 352)" fill="#B9E2A8"/>
+    <ellipse cx="342" cy="336" rx="18" ry="9" transform="rotate(30 342 336)" fill="#B9E2A8"/>
+    <ellipse cx="306" cy="318" rx="16" ry="8" transform="rotate(-40 306 318)" fill="#B9E2A8"/>
+    <ellipse cx="334" cy="300" rx="14" ry="7" transform="rotate(35 334 300)" fill="#B9E2A8"/>
+  </g>
+</g>
+</svg>
