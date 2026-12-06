@@ -1,6 +1,6 @@
 // 여백의 기록 — IndexedDB 저장소
 // localStorage(약 5MB)는 사진 몇십 장이면 가득 차므로 IndexedDB를 사용합니다.
-//  records : 'd:YYYY-MM-DD' → diary, 'p:<id>' → place
+//  records : 'd:YYYY-MM-DD' → diary, 'p:<id>' → place, 'e:<id>' → 앱 일정
 //  photos  : photoId → dataURL
 //  kv      : 설정·캐시·동기화 상태
 
@@ -41,7 +41,7 @@ const reqP = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result
 
 export const store = {
   async loadRecords() {
-    const diaries = {}, places = {};
+    const diaries = {}, places = {}, events = {};
     await tx('records', 'readonly', st => new Promise((res, rej) => {
       const cur = st.openCursor();
       cur.onsuccess = () => {
@@ -50,11 +50,12 @@ export const store = {
         const k = String(c.key);
         if (k.startsWith('d:')) diaries[k.slice(2)] = c.value;
         else if (k.startsWith('p:')) places[k.slice(2)] = c.value;
+        else if (k.startsWith('e:')) events[k.slice(2)] = c.value;
         c.continue();
       };
       cur.onerror = () => rej(cur.error);
     }));
-    return { diaries, places };
+    return { diaries, places, events };
   },
 
   /** entries: Array<['d:2026-12-01', value] | [key, undefined → 삭제]> */

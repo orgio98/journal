@@ -7,8 +7,9 @@ import {
 } from './model.js';
 import { GitHubRepo, SyncError, fetchLegacyGist } from './sync.js';
 import { readExifFromFile, groupVisits } from './exif.js';
+import { eventsInRange, normalizeEvent, buildICS, ALARMS_TIMED, ALARMS_ALLDAY, alarmLabel } from './events.js';
 
-const APP_VERSION = '4.2.1';
+const APP_VERSION = '4.3.0';
 const LEGACY_DATA_KEY = 'yeobaek_unified_journal_v3';
 const LEGACY_CFG_KEY = 'yeobaek_unified_cfg_v3';
 const NAVER_TTL = 30 * 60 * 1000;
@@ -91,6 +92,9 @@ function toast(msg, ms = 2600) {
 const S = {
   diaries: {},
   places: {},
+  events: {},             // 앱에서 직접 만든 일정
+  eventsRev: 0,
+  em: null,               // 일정 모달 상태
   cfg: { token: '', repo: '', autoSync: true, legacyGistId: '' },
   naver: { events: [], fetchedAt: 0, warnings: [], calendars: [], error: '' },
   pending: {},            // photoId → 생성시각 (업로드 대기)
@@ -132,7 +136,7 @@ async function flushDirty() {
   if (!S.dirty.size) return;
   const keys = [...S.dirty];
   S.dirty.clear();
-  const entries = keys.map(k => [k, k.startsWith('d:') ? S.diaries[k.slice(2)] : S.places[k.slice(2)]]);
+  const entries = keys.map(k => [k, k.startsWith('d:') ? S.diaries[k.slice(2)] : k.startsWith('e:') ? S.events[k.slice(2)] : S.places[k.slice(2)]]);
   try {
     await store.putRecords(entries);
     setSaveStatus('✓ 저장됨');
@@ -293,16 +297,18 @@ function pickFiles(cb, { multiple = true, accept = 'image/*' } = {}) {
 /* ───────────────────────── 캘린더 일정 ───────────────────────── */
 const occCache = new Map();
 function occRange(fromKey, toKey) {
-  const k = `${fromKey}|${toKey}|${S.naver.fetchedAt}`;
+  const k = `${fromKey}|${toKey}|${S.naver.fetchedAt}|${S.naver.sha || ''}|${S.eventsRev}`;
   if (!occCache.has(k)) {
     if (occCache.size > 12) occCache.clear();
-    const occ = expandEvents(S.naver.events || [], fromKey, toKey);
+    const occ = [...eventsInRange(S.events, fromKey, toKey), ...expandEvents(S.naver.events || [], fromKey, toKey)]
+      .sort((a, b) => a.startKey.localeCompare(b.startKey) || (a.allDay === b.allDay ? (a.startMs || 0) - (b.startMs || 0) : (a.allDay ? -1 : 1)));
     occCache.set(k, { list: occ, byDate: indexByDate(occ, fromKey, toKey) });
   }
   return occCache.get(k);
 }
 const occOn = (key) => occRange(key, key).byDate.get(key) || [];
 const calColor = (name) => {
+  if (name === '내 일정') return 'cal-app';
   const i = (S.naver.calendars || []).indexOf(name);
   return `cal-c${(i < 0 ? 0 : i) % 5}`;
 };
@@ -344,7 +350,9 @@ async function refreshNaver({ silent = false, dispatch = false } = {}) {
     try { status = statusFile ? JSON.parse(statusFile.text) : {}; } catch { /* noop */ }
     const errs = status.errors || [];
     if (!file) {
-      S.naver = { ...S.naver, fetchedAt: Date.now(), error: errs[0] || '아직 캘린더 일정 파일이 없습니다. 설정 › 캘린더에서 연동을 설치하고 시크릿을 등록하세요.' };
+      // 외부 캘린더를 아직 연결하지 않은 상태(오류 아님): 앱 일정만 사용 가능
+      S.naver = { ...S.naver, fetchedAt: Date.now(), events: [], sha: '', notSetup: !errs.length, error: errs[0] || '' };
+      occCache.clear();
     } else {
       const changed = file.sha !== S.naver.sha;
       const r = changed ? parseICS(file.text, { defaultTz: 'Asia/Seoul' }) : null;
@@ -355,6 +363,7 @@ async function refreshNaver({ silent = false, dispatch = false } = {}) {
         fetchedAt: Date.now(),
         updatedAt: status.updatedAt ? Date.parse(status.updatedAt) : 0,
         warnings: errs,
+        notSetup: false,
         error: ''
       };
       if (changed) { occCache.clear(); if (!dispatch) S.naver.pendingUntil = 0; }
@@ -362,7 +371,7 @@ async function refreshNaver({ silent = false, dispatch = false } = {}) {
     }
     await store.kvSet('naver', S.naver);
     if (S.view === 'calendar') renderCalendar();
-    if (!silent && !dispatch) toast(S.naver.error ? S.naver.error : `캘린더 일정 ${S.naver.events.length}건${errs.length ? ' (일부 오류)' : ''}`, 3500);
+    if (!silent && !dispatch) toast(S.naver.error ? S.naver.error : S.naver.notSetup ? '외부 캘린더가 아직 연결되지 않았습니다(설정 › 캘린더 일정).' : `캘린더 일정 ${S.naver.events.length}건${errs.length ? ' (일부 오류)' : ''}`, 3500);
   } catch (e) {
     S.naver.error = e.message || String(e);
     await store.kvSet('naver', S.naver);
@@ -419,9 +428,9 @@ function scheduleSync(ms = 4000) {
 }
 
 function normalizeRemote(data) {
-  if (data && data.schema >= 4) return { diaries: data.diaries || {}, places: data.places || {} };
-  if (data && (Array.isArray(data.places) || data.diaries)) { const c = convertLegacy(data); return { diaries: c.diaries, places: c.places }; }
-  return { diaries: {}, places: {} };
+  if (data && data.schema >= 4) return { diaries: data.diaries || {}, places: data.places || {}, events: data.events || {} };
+  if (data && (Array.isArray(data.places) || data.diaries)) { const c = convertLegacy(data); return { diaries: c.diaries, places: c.places, events: {} }; }
+  return { diaries: {}, places: {}, events: {} };
 }
 const pushableDiaries = () => Object.fromEntries(Object.entries(S.diaries).filter(([, d]) => (d.updatedAt || 0) > 0));
 
@@ -455,21 +464,25 @@ async function runSync({ manual = false } = {}) {
     const gh = new GitHubRepo(S.cfg);
     for (let attempt = 0; attempt < 4; attempt++) {
       const remote = await gh.getJournal();
-      const rv = remote ? normalizeRemote(remote.data) : { diaries: {}, places: {} };
+      const rv = remote ? normalizeRemote(remote.data) : { diaries: {}, places: {}, events: {} };
       const md = mergeMaps(pushableDiaries(), rv.diaries);
       const mp = mergeMaps(S.places, rv.places);
+      const me = mergeMaps(S.events, rv.events);
       const entries = [];
       for (const k of md.pulled) { S.diaries[k] = md.merged[k]; entries.push(['d:' + k, md.merged[k]]); }
       for (const k of mp.pulled) { S.places[k] = mp.merged[k]; entries.push(['p:' + k, mp.merged[k]]); }
-      if (entries.length) { await store.putRecords(entries); pulledAny = true; onPulled(md.pulled, mp.pulled); }
+      for (const k of me.pulled) { S.events[k] = me.merged[k]; entries.push(['e:' + k, me.merged[k]]); }
+      if (me.pulled.length) S.eventsRev++;
+      if (entries.length) { await store.putRecords(entries); pulledAny = true; onPulled(md.pulled, [...mp.pulled, ...me.pulled]); }
 
       await uploadPhotos(gh); // 사진을 먼저 올려야 다른 기기가 참조 시 바로 받을 수 있음
 
-      if (!remote || md.pushNeeded || mp.pushNeeded || !(remote.data && remote.data.schema >= 4)) {
+      if (!remote || md.pushNeeded || mp.pushNeeded || me.pushNeeded || !(remote.data && remote.data.schema >= 4)) {
         const payload = {
           app: 'yeobaek-journal', schema: SCHEMA, updatedAt: Date.now(),
           diaries: pruneTombstones(Object.fromEntries(Object.entries(md.merged).filter(([, d]) => (d.updatedAt || 0) > 0))),
-          places: pruneTombstones(mp.merged)
+          places: pruneTombstones(mp.merged),
+          events: pruneTombstones(me.merged)
         };
         try {
           await gh.putJournal(payload, remote && remote.sha, `sync: ${deviceName()} ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`);
@@ -600,8 +613,8 @@ function renderCalendar() {
   const refreshBtn = `<button class="btn btn-sm" data-act="refreshNaver" ${pending ? 'disabled' : ''} title="캘린더 일정을 지금 다시 가져오기">${pending ? '⏳ 갱신 중' : '↻ 새로고침'}</button>`;
   const naverLine = !syncConfigured()
     ? `<button class="btn btn-sm btn-ghost muted" data-act="openSettings">캘린더 연결하기 →</button>`
-    : (!nv.fetchedAt && !nv.events.length && !nv.error)
-      ? `<button class="btn btn-sm btn-ghost muted" style="flex:1;text-align:left" data-act="openSettings">캘린더 연결하기 →</button>` + refreshBtn
+    : ((!nv.fetchedAt && !nv.events.length && !nv.error) || nv.notSetup)
+      ? `<button class="btn btn-sm btn-ghost muted" style="flex:1;text-align:left" data-act="openSettings">갤럭시·구글 캘린더 연결하기 →</button>` + refreshBtn
     : (nv.error
       ? `<button class="btn btn-sm btn-ghost" style="color:var(--danger);white-space:normal;text-align:left;flex:1" data-act="openSettings">캘린더 일정: ${esc(nv.error)}</button>`
       : `<span class="small muted" style="flex:1">캘린더 일정 ${nv.events.length}건 · ${nv.updatedAt ? `${ago(nv.updatedAt)} 변경` : `${ago(nv.fetchedAt)} 확인`}${nv.warnings.length ? ' · ⚠️ 일부 캘린더 오류' : ''}</span>`) + refreshBtn;
@@ -634,12 +647,13 @@ function renderDayPanel() {
   let html = `<div class="day-head">
     <div><div class="day-title">${fmtLong(k).replace(/^\d+년 /, '')}</div>
     <div class="muted small">${isToday ? '오늘 · ' : ''}일정 ${evs.length} · 장소 ${pls.length} · 일기 ${dia ? '1' : '0'}</div></div>
-    <div class="row"><button class="btn" data-act="photoAutoRecord" aria-label="사진으로 장소 자동 기록" title="사진으로 자동 기록">📷</button><button class="btn" data-act="newPlace">+ 장소</button><button class="btn btn-primary" data-act="openDiary" data-date="${k}">📝 ${dia ? '일기' : '일기 쓰기'}</button></div>
+    <div class="row"><button class="btn" data-act="photoAutoRecord" aria-label="사진으로 장소 자동 기록" title="사진으로 자동 기록">📷</button><button class="btn" data-act="newEvent">+ 일정</button><button class="btn" data-act="newPlace">+ 장소</button><button class="btn btn-primary" data-act="openDiary" data-date="${k}">📝 ${dia ? '일기' : '일기 쓰기'}</button></div>
   </div>`;
   if (!evs.length && !pls.length && !dia) html += `<div class="empty">이 날의 일정이나 기록이 없습니다.</div>`;
   for (const o of evs) {
-    html += `<div class="item item-event"><div class="item-body">
-      <strong>${esc(o.title)}</strong>
+    const ae = o.app ? S.events[o.appId] : null;
+    html += `<div class="item item-event${o.app ? ' item-app' : ''}"${o.app ? ` data-act="editEvent" data-id="${esc(o.appId)}"` : ''}><div class="item-body">
+      <strong>${esc(o.title)}</strong>${ae && ae.alarm != null ? ` <span class="small muted">🔔 ${esc(alarmLabel(ae))}</span>` : ''}
       <div class="meta">${esc(o.multiDay ? `${fmtShort(o.startKey)} ~ ${fmtShort(o.endKey)}` : o.timeLabel)}${o.location ? ' · ' + esc(o.location) : ''}${o.calendar ? ` · <span class="badge ${calColor(o.calendar)}">${esc(o.calendar)}</span>` : ''}</div>
     </div><div class="item-actions">
       <button class="btn btn-sm" data-act="eventToPlace" data-occ="${esc(o.id)}">장소로 기록</button>
@@ -1190,7 +1204,86 @@ function closeModal() {
   const wasSettings = !!$('#cfRepo');
   $('#modalRoot').innerHTML = '';
   S.pm = null;
+  S.em = null;
   if (wasSettings && S.view === 'calendar') renderCalendar(); // 설정 변경(연결 등)을 화면에 반영
+}
+
+/* ───────────────────────── 일정(앱에서 직접 추가) ───────────────────────── */
+function openEventModal(opts = {}) {
+  closePop();
+  const ex = opts.id ? S.events[opts.id] : null;
+  const nowH = new Date().getHours();
+  const defStart = `${String(Math.min(nowH + 1, 23)).padStart(2, '0')}:00`;
+  S.em = ex
+    ? { ...ex, isNew: false }
+    : { id: rid('ev'), title: '', date: opts.date || S.sel, endDate: opts.date || S.sel, allDay: false, start: defStart, end: '',
+        location: '', memo: '', alarm: S.cfg.lastAlarm !== undefined ? S.cfg.lastAlarm : 30, isNew: true };
+  drawEventModal();
+  setTimeout(() => { const t = $('#emTitle'); if (t && S.em && S.em.isNew) t.focus(); }, 50);
+}
+function drawEventModal() {
+  const m = S.em;
+  const alarms = m.allDay ? ALARMS_ALLDAY : ALARMS_TIMED;
+  if (!alarms.some(([v]) => v === m.alarm)) m.alarm = m.allDay ? -540 : (m.alarm == null ? null : 30);
+  const exported = m.exportedAt && !m.isNew;
+  const stale = exported && (m.updatedAt || 0) > m.exportedAt;
+  $('#modalRoot').innerHTML = `<div class="modal-back" data-act="modalBack"><div class="modal" role="dialog" aria-modal="true" aria-label="일정">
+    <h3>${m.isNew ? '🗓️ 새 일정' : '🗓️ 일정 수정'}</h3>
+    <div class="field"><label for="emTitle">제목</label><input id="emTitle" data-em="title" value="${esc(m.title)}" placeholder="예: 정기연주회" autocomplete="off" /></div>
+    <label class="toggle" style="margin-bottom:12px"><input type="checkbox" id="emAllDay" ${m.allDay ? 'checked' : ''} /> 종일</label>
+    <div class="row" style="gap:10px">
+      <div class="field" style="flex:1"><label for="emDate">${m.allDay ? '시작일' : '날짜'}</label><input type="date" id="emDate" data-em="date" value="${esc(m.date)}" /></div>
+      ${m.allDay ? `<div class="field" style="flex:1"><label for="emEndDate">종료일</label><input type="date" id="emEndDate" data-em="endDate" value="${esc(m.endDate || m.date)}" /></div>` : ''}
+    </div>
+    ${m.allDay ? '' : `<div class="row" style="gap:10px">
+      <div class="field" style="flex:1"><label for="emStart">시작</label><input type="time" id="emStart" data-em="start" value="${esc(m.start)}" /></div>
+      <div class="field" style="flex:1"><label for="emEnd">종료</label><input type="time" id="emEnd" data-em="end" value="${esc(m.end)}" placeholder="1시간" /></div>
+    </div>`}
+    <div class="field"><label for="emAlarm">🔔 알람</label><select id="emAlarm">${alarms.map(([v, l]) => `<option value="${v === null ? '' : v}" ${v === m.alarm ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <div class="help">알람은 휴대폰 캘린더가 울립니다. 저장 후 <b>📲 폰 캘린더에 추가</b>를 눌러 주세요.</div></div>
+    <div class="field"><label for="emLoc">장소</label><input id="emLoc" data-em="location" value="${esc(m.location)}" placeholder="선택" /></div>
+    <div class="field"><label for="emMemo">메모</label><textarea id="emMemo" data-em="memo" rows="2" placeholder="선택">${esc(m.memo)}</textarea></div>
+    ${exported ? `<div class="${stale ? 'warn' : 'status-line ok'}">${stale ? '⚠️ 폰 캘린더에 추가한 뒤 수정했습니다. 폰 캘린더의 기존 일정은 자동으로 바뀌지 않으니, 지우고 다시 추가해 주세요.' : `✓ ${new Date(m.exportedAt).toLocaleDateString('ko-KR')} 폰 캘린더에 추가함`}</div>` : ''}
+    <div class="modal-foot" style="flex-wrap:wrap">
+      ${m.isNew ? '' : '<button class="btn btn-danger" data-act="evDelete">삭제</button>'}
+      <span class="spacer"></span>
+      <button class="btn" data-act="evSave">저장</button>
+      <button class="btn btn-primary" data-act="evSavePhone">📲 저장 + 폰 캘린더에 추가</button>
+    </div>
+  </div></div>`;
+}
+function readEventForm() {
+  const m = S.em;
+  for (const el of $$('#modalRoot [data-em]')) m[el.dataset.em] = el.value;
+  m.allDay = $('#emAllDay').checked;
+  const a = $('#emAlarm').value;
+  m.alarm = a === '' ? null : Number(a);
+}
+function evSave() {
+  readEventForm();
+  const m = S.em;
+  if (!m.title.trim()) { toast('제목을 입력해 주세요.'); $('#emTitle').focus(); return null; }
+  if (!m.date) { toast('날짜를 선택해 주세요.'); return null; }
+  const { isNew, ...rest } = m;
+  const rec = normalizeEvent({ ...rest, updatedAt: Date.now() });
+  S.events[rec.id] = rec;
+  S.eventsRev++;
+  S.cfg.lastAlarm = rec.alarm; saveCfg();
+  markDirty('e:' + rec.id);
+  return rec;
+}
+/** VALARM 포함 .ics 를 내려받으면 휴대폰 캘린더(삼성·구글·iOS)가 내용이 채워진 채 열림 → '저장' */
+function sendToPhoneCalendar(rec) {
+  const blob = new Blob([buildICS([rec])], { type: 'text/calendar;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${(rec.title || 'event').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40)}.ics`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  rec.exportedAt = Date.now();
+  markDirty('e:' + rec.id);
 }
 
 /* ───────────────────────── 렌더링: 방문장소 ───────────────────────── */
@@ -1347,7 +1440,7 @@ async function exportJson() {
   const refs = referencedPhotoIds(S.diaries, S.places);
   const photos = {};
   for (const id of refs) { const u = await getPhotoUrl(id); if (u) photos[id] = u; }
-  const data = { app: 'yeobaek-journal', schema: SCHEMA, exportedAt: new Date().toISOString(), diaries: pushableDiaries(), places: S.places, photos };
+  const data = { app: 'yeobaek-journal', schema: SCHEMA, exportedAt: new Date().toISOString(), diaries: pushableDiaries(), places: S.places, events: S.events, photos };
   const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -1361,7 +1454,7 @@ async function exportJson() {
 
 async function importData(data) {
   let conv;
-  if (data && data.schema >= 4) conv = { diaries: data.diaries || {}, places: data.places || {}, photos: data.photos || {} };
+  if (data && data.schema >= 4) conv = { diaries: data.diaries || {}, places: data.places || {}, events: data.events || {}, photos: data.photos || {} };
   else conv = convertLegacy(data);
   await store.putPhotos(conv.photos);
   for (const id of Object.keys(conv.photos)) S.pending[id] = Date.now();
@@ -1370,6 +1463,9 @@ async function importData(data) {
   const mp = mergeMaps(S.places, conv.places);
   md.pulled.forEach(k => { S.diaries[k] = md.merged[k]; markDirty('d:' + k); });
   mp.pulled.forEach(k => { S.places[k] = mp.merged[k]; markDirty('p:' + k); });
+  const me = mergeMaps(S.events, conv.events || {});
+  me.pulled.forEach(k => { S.events[k] = me.merged[k]; markDirty('e:' + k); });
+  if (me.pulled.length) S.eventsRev++;
   await flushDirty();
   render();
   return { diaries: md.pulled.length, places: mp.pulled.length, photos: Object.keys(conv.photos).length };
@@ -1418,6 +1514,23 @@ const actions = {
   openDiary: (el) => { if (el.dataset.date) setSel(el.dataset.date); go('diary'); },
   dayShift: (el) => { flushDirty(); setSel(addDaysKey(S.sel, +el.dataset.d)); renderDiary(); },
   newPlace: () => openPlaceModal({ date: S.sel }),
+  newEvent: () => openEventModal({ date: S.sel }),
+  editEvent: (el) => openEventModal({ id: el.dataset.id }),
+  evSave: () => { const r = evSave(); if (!r) return; closeModal(); render(); toast('일정을 저장했습니다.'); },
+  evSavePhone: () => {
+    const r = evSave(); if (!r) return;
+    sendToPhoneCalendar(r);
+    closeModal(); render();
+    toast(r.alarm != null ? '휴대폰 캘린더가 열리면 "저장"을 눌러 주세요. 알람은 휴대폰이 울립니다.' : '휴대폰 캘린더가 열리면 "저장"을 눌러 주세요.', 5000);
+  },
+  evDelete: () => {
+    const m = S.em;
+    if (!confirm(`'${m.title}' 일정을 삭제할까요?${m.exportedAt ? '\n(휴대폰 캘린더에 추가한 일정은 휴대폰에서 따로 지워 주세요)' : ''}`)) return;
+    S.events[m.id] = { id: m.id, deleted: true, updatedAt: Date.now() };
+    S.eventsRev++;
+    markDirty('e:' + m.id);
+    closeModal(); render(); toast('일정을 삭제했습니다.');
+  },
   editPlace: (el) => openPlaceModal({ id: el.dataset.id }),
   eventToPlace: (el) => {
     const o = S.dayOccs.get(el.dataset.occ);
@@ -1585,6 +1698,7 @@ function bindEvents() {
     if (t.id === 'pMood') { curDiary().mood = t.value; diaryChanged(); }
     else if (t.id === 'diaryDate' && t.value) { flushDirty(); setSel(t.value); renderDiary(); }
     else if (t.id === 'placeSort') { S.placeSort = t.value; renderPlaces(); }
+    else if (t.id === 'emAllDay' && S.em) { readEventForm(); S.em.alarm = S.em.allDay ? -540 : 30; drawEventModal(); }
     else if (t.hasAttribute('data-todo')) {
       const b = getBlock(t.closest('[data-bid]').dataset.bid);
       b.checked = t.checked;
@@ -1648,6 +1762,7 @@ async function init() {
     const r = await store.loadRecords();
     S.diaries = r.diaries;
     S.places = r.places;
+    S.events = r.events || {};
     S.cfg = { ...S.cfg, ...((await store.kvGet('cfg')) || {}) };
     S.pending = (await store.kvGet('pending')) || {};
     S.naver = { ...S.naver, ...((await store.kvGet('naver')) || {}) };
