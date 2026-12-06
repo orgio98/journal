@@ -159,6 +159,8 @@ body.kb-open .bottom-nav { transform: translateY(110%); }
 .cal-c2 { background: var(--purple-soft); color: var(--purple); }
 .cal-c3 { background: var(--amber-soft); color: var(--amber); }
 .cal-c4 { background: var(--pink-soft); color: var(--pink); }
+.cal-app { background: var(--text); color: var(--bg); }
+.item-app { cursor: pointer; border-left: 4px solid var(--text); }
 .search {
   width: 100%; border: 1px solid var(--border); background: var(--surface); border-radius: 10px;
   padding: 10px 13px; font-size: 16px; outline: none;
@@ -202,6 +204,7 @@ body.kb-open .bottom-nav { transform: translateY(110%); }
   .cal-num .cam { font-size: 8px; top: 2px; right: 2px; }
 }
 
+.day-head .row { flex-wrap: wrap; justify-content: flex-end; }
 .day-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }
 .day-title { font-size: 17px; font-weight: 800; }
 .item {
