@@ -146,7 +146,7 @@ def discover_calendars(cli):
     return cals
 
 
-def fetch_events(cli, cal_url, start, end):
+def _query(cli, cal_url, start, end):
     tr = f'<c:time-range start="{start}" end="{end}"/>' if start else ''
     body = ('<?xml version="1.0" encoding="utf-8"?>'
             '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
@@ -154,17 +154,95 @@ def fetch_events(cli, cal_url, start, end):
             '<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">' + tr +
             '</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>')
     code, text, _ = cli.request('REPORT', cal_url, body, depth=1)
-    if code != 207:
-        if start:  # 시간 범위 필터를 지원하지 않는 서버 → 전체 조회
-            return fetch_events(cli, cal_url, None, None)
-        raise CalDAVError(f'REPORT {cal_url} → HTTP {code}')
-    items = []
+    return code, (_split(cal_url, text) if code == 207 else ({}, []))
+
+
+def _split(cal_url, text):
+    """multistatus → ({href: ics}, [본문 없이 href만 온 항목])"""
+    data, bare = {}, []
+    base = cal_url.rstrip('/')
     for href, props in parse_multistatus(text):
+        if not href or href.rstrip('/') == base or urljoin(cal_url, href).rstrip('/') == base:
+            continue  # 컬렉션 자신
         cd = props.get(CAL + 'calendar-data')
         if cd is not None and cd.text and 'BEGIN:VCALENDAR' in cd.text:
-            items.append((href, cd.text.strip()))
-    items.sort()
-    return [t for _, t in items]
+            data[href] = cd.text.strip()
+        else:
+            bare.append(href)
+    return data, bare
+
+
+def _multiget(cli, cal_url, hrefs):
+    data = {}
+    for i in range(0, len(hrefs), 40):
+        chunk = hrefs[i:i + 40]
+        body = ('<?xml version="1.0" encoding="utf-8"?>'
+                '<c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                '<d:prop><d:getetag/><c:calendar-data/></d:prop>'
+                + ''.join(f'<d:href>{h}</d:href>' for h in chunk) + '</c:calendar-multiget>')
+        code, text, _ = cli.request('REPORT', cal_url, body, depth=1)
+        if code != 207:
+            return data, code
+        got, _ = _split(cal_url, text)
+        data.update(got)
+    return data, 207
+
+
+def _list_resources(cli, cal_url):
+    res, _ = cli.propfind(cal_url, '<d:getetag/><d:getcontenttype/><d:resourcetype/>', depth=1)
+    base = cal_url.rstrip('/')
+    out = []
+    for href, props in res:
+        if not href or urljoin(cal_url, href).rstrip('/') == base:
+            continue
+        rt = props.get(DAV + 'resourcetype')
+        if rt is not None and rt.find(DAV + 'collection') is not None:
+            continue
+        out.append(href)
+    return out
+
+
+def _get_each(cli, cal_url, hrefs, limit=800):
+    data = {}
+    for h in hrefs[:limit]:
+        code, text, _ = cli.request('GET', urljoin(cal_url, h))
+        if code == 200 and 'BEGIN:VCALENDAR' in text:
+            data[h] = text.strip()
+    return data
+
+
+def fetch_events(cli, cal_url, start, end, name=''):
+    """서버마다 지원 방식이 달라 순서대로 시도:
+    ① calendar-query(기간) ② calendar-query(전체) ③ multiget ④ PROPFIND 목록 + multiget/GET"""
+    diag = []
+    code, (data, bare) = _query(cli, cal_url, start, end)
+    diag.append(f'query={code}:{len(data)}/{len(bare)}')
+    if not data and not bare:
+        code, (data, bare) = _query(cli, cal_url, None, None)
+        diag.append(f'query_all={code}:{len(data)}/{len(bare)}')
+    if bare:
+        got, c = _multiget(cli, cal_url, bare)
+        diag.append(f'multiget={c}:{len(got)}')
+        data.update(got)
+        if not got:
+            got = _get_each(cli, cal_url, bare)
+            diag.append(f'get={len(got)}')
+            data.update(got)
+    if not data:
+        try:
+            hrefs = _list_resources(cli, cal_url)
+            diag.append(f'list={len(hrefs)}')
+            if hrefs:
+                got, c = _multiget(cli, cal_url, hrefs)
+                diag.append(f'multiget2={c}:{len(got)}')
+                if not got:
+                    got = _get_each(cli, cal_url, hrefs)
+                    diag.append(f'get2={len(got)}')
+                data.update(got)
+        except CalDAVError as e:
+            diag.append(f'list_err={str(e)[:60]}')
+    print(f'[{name}] ' + ' '.join(diag))
+    return [data[h] for h in sorted(data)]
 
 
 def with_calname(vcal, name):
@@ -246,8 +324,10 @@ def main():
     for name, url, i in sources:
         label = name or f'캘린더 {i}'
         try:
-            text = drop_old_events(fetch_url(url), cutoff)
+            raw = fetch_url(url)
+            text = drop_old_events(raw, cutoff)
             label = name or calname_of(text) or label
+            print(f'[{label}] raw_events={raw.count("BEGIN:VEVENT")} bytes={len(raw)}')
             if name:
                 text = with_calname(text, name)
             n = text.count('BEGIN:VEVENT')
@@ -268,7 +348,7 @@ def main():
                     cal_status.append({'name': cal['name'], 'count': len(evs)})
                 except CalDAVError as e:
                     errors.append(f"{cal['name']}: {e}")
-        except (CalDAVError, urllib.error.URLError, ET.ParseError) as e:
+        except Exception as e:  # noqa: BLE001 — 네이버 실패가 다른 캘린더 수집을 막지 않도록
             errors.append(f'네이버: {e}')
 
     if not sources and not (user and pw):
