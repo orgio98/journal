@@ -4,7 +4,7 @@ name: calendar-sync
 on:
   schedule:
     - cron: '17 * * * *'   # 매시 17분 (GitHub 사정에 따라 몇 분 늦을 수 있음)
-  workflow_dispatch:        # 앱의 📅 버튼으로 즉시 실행
+  workflow_dispatch:        # 앱의 ↻ 새로고침으로 즉시 실행
 
 permissions:
   contents: write
